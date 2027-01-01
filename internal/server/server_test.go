@@ -444,3 +444,206 @@ func TestServerAttachmentsCRUDAndDownloadHeader(t *testing.T) {
 		t.Fatalf("expected upstream delete called")
 	}
 }
+
+func TestServerIssueWorklogsPlanningAndDoneEstimateEnforcement(t *testing.T) {
+	var epicKey = "CORE-10"
+	var sprintID int64 = 100
+	var sprintName = "Sprint 1"
+	var origEstSec = 0
+	var taskTypeSet = false
+	var statusName = "In Progress"
+	var statusCat = "indeterminate"
+	var movedToBacklog = false
+
+	ts, _ := newTestServer(t, func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/rest/api/3/field":
+			_ = json.NewEncoder(w).Encode([]map[string]any{
+				{"id": "customfield_10020", "name": "Sprint", "schema": map[string]any{"custom": "com.pyxis.greenhopper.jira:gh-sprint"}},
+			})
+		case r.Method == http.MethodGet && r.URL.Path == "/rest/api/3/issue/CORE-50":
+			fields := map[string]any{
+				"summary":      "Implement feature",
+				"status":       map[string]any{"name": statusName, "statusCategory": map[string]any{"key": statusCat}},
+				"issuetype":    map[string]any{"name": "Task", "hierarchyLevel": 0},
+				"timetracking": map[string]any{"originalEstimateSeconds": origEstSec, "timeSpentSeconds": 5400},
+			}
+			if epicKey != "" {
+				fields["parent"] = map[string]any{"key": epicKey, "fields": map[string]any{"summary": "Main Epic"}}
+			}
+			if sprintID > 0 {
+				fields["customfield_10020"] = []map[string]any{{"id": sprintID, "name": sprintName, "state": "active"}}
+			}
+			if taskTypeSet {
+				fields["customfield_task"] = map[string]any{"id": "10", "value": "Feature"}
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{"id": "5050", "key": "CORE-50", "fields": fields})
+		case r.Method == http.MethodGet && r.URL.Path == "/rest/api/3/issue/CORE-50/editmeta":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"fields": map[string]any{
+					"customfield_task": map[string]any{
+						"name":          "任务类型",
+						"schema":        map[string]any{"type": "option"},
+						"allowedValues": []map[string]any{{"id": "10", "value": "Feature"}},
+					},
+				},
+			})
+		case r.Method == http.MethodGet && r.URL.Path == "/rest/api/3/search/jql":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"issues": []map[string]any{
+					{"id": "1", "key": "CORE-1", "fields": map[string]any{"customfield_task": map[string]any{"id": "10", "value": "Feature"}}},
+				},
+			})
+		case r.Method == http.MethodGet && r.URL.Path == "/worklogs/issue/5050":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"results": []map[string]any{
+					{"tempoWorklogId": 1, "issue": map[string]any{"id": 5050}, "author": map[string]any{"accountId": "acc-1"}, "timeSpentSeconds": 3600, "startDate": "2026-12-30", "startTime": "09:00:00", "description": "mine"},
+					{"tempoWorklogId": 2, "issue": map[string]any{"id": 5050}, "author": map[string]any{"accountId": "acc-2"}, "timeSpentSeconds": 1800, "startDate": "2026-12-30", "startTime": "10:00:00", "description": "peer"},
+				},
+			})
+		case r.Method == http.MethodPut && r.URL.Path == "/rest/api/3/issue/CORE-50":
+			var body struct {
+				Fields map[string]any `json:"fields"`
+				Update map[string]any `json:"update"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			if p, ok := body.Fields["parent"]; ok {
+				if p == nil {
+					epicKey = ""
+				} else if pm, ok := p.(map[string]any); ok {
+					epicKey, _ = pm["key"].(string)
+				}
+			}
+			var tt map[string]any
+			if ftt, ok := body.Fields["timetracking"].(map[string]any); ok {
+				tt = ftt
+			}
+			if updList, ok := body.Update["timetracking"].([]any); ok && len(updList) > 0 {
+				if editObj, ok := updList[0].(map[string]any)["edit"].(map[string]any); ok {
+					tt = editObj
+				}
+			}
+			if tt != nil {
+				if oe, _ := tt["originalEstimate"].(string); oe == "" {
+					origEstSec = 0
+				} else if oe == "2h 30m" {
+					origEstSec = 9000
+				} else if oe == "1h" {
+					origEstSec = 3600
+				}
+			}
+			if _, ok := body.Fields["customfield_task"]; ok {
+				taskTypeSet = true
+			}
+			w.WriteHeader(http.StatusNoContent)
+		case r.Method == http.MethodPost && r.URL.Path == "/rest/agile/1.0/backlog/issue":
+			movedToBacklog = true
+			sprintID = 0
+			sprintName = ""
+			w.WriteHeader(http.StatusNoContent)
+		case r.Method == http.MethodPost && r.URL.Path == "/rest/api/3/issue/CORE-50/transitions":
+			statusName = "Done"
+			statusCat = "done"
+			w.WriteHeader(http.StatusNoContent)
+		case r.Method == http.MethodGet && r.URL.Path == "/rest/api/3/issue/EPIC-1":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"id":  "9999",
+				"key": "EPIC-1",
+				"fields": map[string]any{
+					"summary":   "Parent Epic",
+					"status":    map[string]any{"name": statusName, "statusCategory": map[string]any{"key": statusCat}},
+					"issuetype": map[string]any{"name": "Epic", "hierarchyLevel": 1},
+				},
+			})
+		case r.Method == http.MethodGet && r.URL.Path == "/rest/api/3/issue/EPIC-1/editmeta":
+			_ = json.NewEncoder(w).Encode(map[string]any{"fields": map[string]any{}})
+		case r.Method == http.MethodPost && r.URL.Path == "/rest/api/3/issue/EPIC-1/transitions":
+			w.WriteHeader(http.StatusNoContent)
+		default:
+			http.NotFound(w, r)
+		}
+	})
+
+	// 1. GET /api/issues/{key} returns epic/sprint/estimate
+	resp, err := http.Get(ts.URL + "/api/issues/CORE-50")
+	if err != nil || resp.StatusCode != http.StatusOK {
+		t.Fatalf("GET /api/issues/CORE-50 failed: %v %v", resp, err)
+	}
+	var detail types.JiraIssueDetail
+	_ = json.NewDecoder(resp.Body).Decode(&detail)
+	resp.Body.Close()
+	if detail.EpicKey != "CORE-10" || detail.EpicSummary != "Main Epic" || detail.SprintID != 100 || detail.TimeSpentSeconds != 5400 {
+		t.Fatalf("unexpected issue detail: %+v", detail)
+	}
+
+	// 2. GET /api/issues/{key}/worklogs returns my/all totals & items
+	resp, err = http.Get(ts.URL + "/api/issues/CORE-50/worklogs")
+	if err != nil || resp.StatusCode != http.StatusOK {
+		t.Fatalf("GET /api/issues/CORE-50/worklogs failed: %v %v", resp, err)
+	}
+	var wl types.IssueWorklogsSummary
+	_ = json.NewDecoder(resp.Body).Decode(&wl)
+	resp.Body.Close()
+	if wl.MyTotalSeconds != 3600 || wl.AllTotalSeconds != 5400 || wl.MyCount != 1 || wl.AllCount != 2 || len(wl.Items) != 1 {
+		t.Fatalf("unexpected issue worklogs: %+v", wl)
+	}
+
+	// 3. PUT /api/issues/{key}/fields updates epicKey, sprintId=0 (backlog), originalEstimateHours, custom fields
+	req, _ := http.NewRequest(http.MethodPut, ts.URL+"/api/issues/CORE-50/fields", bytes.NewBufferString(`{"epicKey":"CORE-20","sprintId":0,"originalEstimateHours":2.5,"fields":{"customfield_note":"hi"}}`))
+	resp, err = http.DefaultClient.Do(req)
+	if err != nil || resp.StatusCode != http.StatusOK {
+		t.Fatalf("PUT /api/issues/CORE-50/fields failed: %v %v", resp, err)
+	}
+	var updated types.JiraIssue
+	_ = json.NewDecoder(resp.Body).Decode(&updated)
+	resp.Body.Close()
+	if updated.EpicKey != "CORE-20" || !movedToBacklog || updated.SprintID != 0 || updated.OriginalEstimateSeconds != 9000 {
+		t.Fatalf("unexpected planning update result: %+v backlog=%v", updated, movedToBacklog)
+	}
+
+	// Reset estimate to 0 to test Done enforcement
+	origEstSec = 0
+
+	// 4. POST transition to Done on non-Epic without estimate returns single 422 with BOTH timetracking and customfield_task + myLoggedSeconds
+	resp, err = http.Post(ts.URL+"/api/issues/CORE-50/transitions", "application/json", bytes.NewBufferString(`{"transitionId":"51","toStatusCategory":"done"}`))
+	if err != nil {
+		t.Fatalf("transition request failed: %v", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusUnprocessableEntity {
+		t.Fatalf("expected 422, got %d", resp.StatusCode)
+	}
+	var body422 map[string]any
+	_ = json.NewDecoder(resp.Body).Decode(&body422)
+	if body422["code"] != "FIELDS_REQUIRED" || body422["myLoggedSeconds"].(float64) != 3600 {
+		t.Fatalf("unexpected 422 payload: %#v", body422)
+	}
+	reqFields, _ := body422["requiredEditFields"].([]any)
+	if len(reqFields) != 2 {
+		t.Fatalf("expected 2 requiredEditFields (timetracking + customfield_task), got %#v", reqFields)
+	}
+	keys := map[string]bool{}
+	for _, rf := range reqFields {
+		keys[rf.(map[string]any)["key"].(string)] = true
+	}
+	if !keys["timetracking"] || !keys["customfield_task"] {
+		t.Fatalf("expected timetracking and customfield_task, got %#v", reqFields)
+	}
+
+	// 5. Retry with editFields containing timetracking (numeric hours) and customfield_task succeeds with 200
+	resp2, err := http.Post(ts.URL+"/api/issues/CORE-50/transitions", "application/json", bytes.NewBufferString(`{"transitionId":"51","toStatusCategory":"done","editFields":{"timetracking":1,"customfield_task":{"id":"10"}}}`))
+	if err != nil || resp2.StatusCode != http.StatusOK {
+		t.Fatalf("retry transition failed: %v %v", resp2, err)
+	}
+	resp2.Body.Close()
+	if !taskTypeSet || origEstSec != 3600 {
+		t.Fatalf("expected both timetracking=1h and customfield_task set, got est=%d task=%v", origEstSec, taskTypeSet)
+	}
+
+	// 6. POST transition to Done on an Epic does NOT require timetracking
+	resp3, err := http.Post(ts.URL+"/api/issues/EPIC-1/transitions", "application/json", bytes.NewBufferString(`{"transitionId":"51","toStatus":"Done"}`))
+	if err != nil || resp3.StatusCode != http.StatusOK {
+		t.Fatalf("expected Epic transition to succeed with 200, got %v %v", resp3, err)
+	}
+	resp3.Body.Close()
+}

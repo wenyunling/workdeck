@@ -330,6 +330,18 @@ func BuildTools(deps BackendDeps) []ToolDef {
 			},
 		},
 		{
+			Name:        "get_issue_worklogs",
+			Description: "Get worklog summary (my total, all users total, original estimate, and my worklog items) for a Jira issue.",
+			Annotations: readOnlyAnnotations(),
+			InputSchema: objSchema(map[string]any{
+				"issueKey": map[string]any{"type": "string", "description": "Jira issue key or numeric issue ID."},
+			}, "issueKey"),
+			Handler: func(_ context.Context, args map[string]any) (any, error) {
+				_, creds := deps.GetCredsAndSettings()
+				return deps.Client.GetIssueWorklogs(creds, strArg(args, "issueKey"))
+			},
+		},
+		{
 			Name:        "get_create_meta",
 			Description: "Get available Jira projects, issue types, and required custom fields for creating a new issue.",
 			Annotations: readOnlyAnnotations(),
@@ -374,9 +386,10 @@ func BuildTools(deps BackendDeps) []ToolDef {
 				"summary":       map[string]any{"type": "string", "description": "Issue title."},
 				"description":   map[string]any{"type": "string", "description": "Markdown description."},
 				"assignToMe":    map[string]any{"type": "boolean", "description": "Defaults to true."},
-				"epicKey":       map[string]any{"type": "string", "description": "Optional parent Epic key."},
-				"sprintId":      map[string]any{"type": "integer", "description": "Optional Sprint ID from get_recommended_sprints."},
-				"fields":        map[string]any{"type": "object", "description": "Additional required custom fields map."},
+				"epicKey":               map[string]any{"type": "string", "description": "Optional parent Epic key."},
+				"sprintId":              map[string]any{"type": "integer", "description": "Optional Sprint ID from get_recommended_sprints."},
+				"originalEstimateHours": map[string]any{"type": "number", "description": "Optional original estimate in hours (e.g. 2.5, 7.5)."},
+				"fields":                map[string]any{"type": "object", "description": "Additional required custom fields map."},
 			}, "projectKey", "summary"),
 			Handler: func(_ context.Context, args map[string]any) (any, error) {
 				_, creds := deps.GetCredsAndSettings()
@@ -390,6 +403,9 @@ func BuildTools(deps BackendDeps) []ToolDef {
 					EpicKey:       strArg(args, "epicKey"),
 					SprintID:      int64Arg(args, "sprintId"),
 					Fields:        mapArg(args, "fields"),
+				}
+				if h, ok := floatArg(args, "originalEstimateHours"); ok && h > 0 {
+					in.OriginalEstimateHours = h
 				}
 				iss, err := deps.Client.CreateIssue(creds, in)
 				if err != nil {
@@ -416,19 +432,45 @@ func BuildTools(deps BackendDeps) []ToolDef {
 		},
 		{
 			Name:        "update_issue_fields",
-			Description: "Update fields (such as Task type or custom option fields) on a Jira issue.",
+			Description: "Update title (summary), planning fields (epicKey, sprintId, originalEstimateHours), and/or custom fields on a Jira issue. Pass epicKey=\"\" to clear parent, sprintId=0 to move to backlog, or originalEstimateHours<=0 to clear estimate.",
 			Annotations: writeAnnotations(true),
 			InputSchema: objSchema(map[string]any{
-				"issueKey": map[string]any{"type": "string", "description": "Jira issue key."},
-				"fields":   map[string]any{"type": "object", "description": "Jira field update payload, e.g. {\"customfield_12345\": {\"id\": \"10\"}}."},
-			}, "issueKey", "fields"),
+				"issueKey":              map[string]any{"type": "string", "description": "Jira issue key."},
+				"summary":               map[string]any{"type": "string", "description": "Optional updated issue summary/title."},
+				"fields":                map[string]any{"type": "object", "description": "Jira field update payload, e.g. {\"customfield_12345\": {\"id\": \"10\"}}."},
+				"epicKey":               map[string]any{"type": "string", "description": "Optional parent Epic key. Empty string clears parent."},
+				"sprintId":              map[string]any{"type": "integer", "description": "Optional Sprint ID. 0 moves issue to backlog."},
+				"originalEstimateHours": map[string]any{"type": "number", "description": "Optional original estimate in hours. <= 0 clears estimate."},
+			}, "issueKey"),
 			Handler: func(_ context.Context, args map[string]any) (any, error) {
 				_, creds := deps.GetCredsAndSettings()
-				fields := mapArg(args, "fields")
-				if len(fields) == 0 {
-					return nil, errors.New("请提供要更新的 fields 对象")
+				in := types.JiraUpdateIssueInput{
+					Fields: mapArg(args, "fields"),
 				}
-				iss, err := deps.Client.UpdateIssueFields(creds, strArg(args, "issueKey"), fields)
+				hasAny := len(in.Fields) > 0
+				if v, ok := args["summary"]; ok && v != nil {
+					sum := strings.TrimSpace(fmt.Sprint(v))
+					in.Summary = &sum
+					hasAny = true
+				}
+				if v, ok := args["epicKey"]; ok && v != nil {
+					ek := strings.TrimSpace(fmt.Sprint(v))
+					in.EpicKey = &ek
+					hasAny = true
+				}
+				if v, ok := args["sprintId"]; ok && v != nil {
+					sid := int64Arg(args, "sprintId")
+					in.SprintID = &sid
+					hasAny = true
+				}
+				if h, ok := floatArg(args, "originalEstimateHours"); ok {
+					in.OriginalEstimateHours = &h
+					hasAny = true
+				}
+				if !hasAny {
+					return nil, errors.New("请至少提供 summary、fields、epicKey、sprintId 或 originalEstimateHours 之一")
+				}
+				iss, err := deps.Client.UpdateIssuePlanningAndFields(creds, strArg(args, "issueKey"), in)
 				if err != nil {
 					return nil, err
 				}

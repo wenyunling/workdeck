@@ -287,7 +287,7 @@ export const OverviewView: React.FC<OverviewViewProps> = ({
               </div>
 
               <div className="flex items-center gap-1.5 shrink-0">
-                {remainingSeconds > 0 && !selectedDay.isHoliday && (
+                {selectedDay.isWorkday && remainingSeconds > 0 && (
                   <button
                     type="button"
                     title={`按 ${formatHours(targetSeconds)} 补满剩余 ${formatHours(remainingSeconds)}`}
@@ -302,7 +302,7 @@ export const OverviewView: React.FC<OverviewViewProps> = ({
                     不加班补满
                   </button>
                 )}
-                {remainingOvertimeSeconds > 0 && (
+                {selectedDay.isWorkday && remainingOvertimeSeconds > 0 && (
                   <button
                     type="button"
                     title={`按 ${formatHours(overtimeTargetSeconds)} 补满剩余 ${formatHours(remainingOvertimeSeconds)}`}

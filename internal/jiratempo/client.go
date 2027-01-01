@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"mime"
 	"mime/multipart"
 	"net/http"
@@ -157,28 +158,29 @@ type sprintRaw struct {
 	BoardID int64  `json:"originBoardId"`
 }
 
-func extractSprintInfo(raw json.RawMessage) (name string, isActive bool) {
+func extractSprintInfo(raw json.RawMessage) (id int64, name string, isActive bool) {
 	trimmed := bytes.TrimSpace(raw)
 	if len(trimmed) == 0 || string(trimmed) == "null" {
-		return "", false
+		return 0, "", false
 	}
 	var arr []sprintRaw
 	if err := json.Unmarshal(trimmed, &arr); err == nil {
 		for i := len(arr) - 1; i >= 0; i-- {
 			if strings.EqualFold(strings.TrimSpace(arr[i].State), "active") {
-				return strings.TrimSpace(arr[i].Name), true
+				return arr[i].ID, strings.TrimSpace(arr[i].Name), true
 			}
 		}
 		if len(arr) > 0 {
-			return strings.TrimSpace(arr[len(arr)-1].Name), false
+			last := arr[len(arr)-1]
+			return last.ID, strings.TrimSpace(last.Name), false
 		}
-		return "", false
+		return 0, "", false
 	}
 	var single sprintRaw
-	if err := json.Unmarshal(trimmed, &single); err == nil && single.Name != "" {
-		return strings.TrimSpace(single.Name), strings.EqualFold(strings.TrimSpace(single.State), "active")
+	if err := json.Unmarshal(trimmed, &single); err == nil && (single.Name != "" || single.ID > 0) {
+		return single.ID, strings.TrimSpace(single.Name), strings.EqualFold(strings.TrimSpace(single.State), "active")
 	}
-	return "", false
+	return 0, "", false
 }
 
 func isEpicIssueType(name string, hierarchyLevel int) bool {
@@ -234,11 +236,40 @@ func parseJiraIssueRaw(item jiraIssueRaw, sprintFieldID string) (issue types.Jir
 			isEpic = isEpicIssueType(issueTypeName, it.HierarchyLevel)
 		}
 	}
+	var sprintID int64
 	sprintName := ""
 	isActiveSprint := false
 	if sprintFieldID != "" {
 		if raw, ok := item.Fields[sprintFieldID]; ok {
-			sprintName, isActiveSprint = extractSprintInfo(raw)
+			sprintID, sprintName, isActiveSprint = extractSprintInfo(raw)
+		}
+	}
+	epicKey := ""
+	epicSummary := ""
+	if !isEpic {
+		if raw, ok := item.Fields["parent"]; ok {
+			var p struct {
+				Key    string `json:"key"`
+				Fields struct {
+					Summary string `json:"summary"`
+				} `json:"fields"`
+			}
+			if json.Unmarshal(raw, &p) == nil {
+				epicKey = strings.TrimSpace(p.Key)
+				epicSummary = strings.TrimSpace(p.Fields.Summary)
+			}
+		}
+	}
+	origEstSec := 0
+	timeSpentSec := 0
+	if raw, ok := item.Fields["timetracking"]; ok {
+		var tt struct {
+			OriginalEstimateSeconds int `json:"originalEstimateSeconds"`
+			TimeSpentSeconds        int `json:"timeSpentSeconds"`
+		}
+		if json.Unmarshal(raw, &tt) == nil {
+			origEstSec = tt.OriginalEstimateSeconds
+			timeSpentSec = tt.TimeSpentSeconds
 		}
 	}
 	if raw, ok := item.Fields["assignee"]; ok {
@@ -253,16 +284,21 @@ func parseJiraIssueRaw(item jiraIssueRaw, sprintFieldID string) (issue types.Jir
 		descriptionRaw = raw
 	}
 	issue = types.JiraIssue{
-		ID:             item.ID,
-		Key:            item.Key,
-		Summary:        summary,
-		Status:         statusName,
-		StatusCategory: statusCat,
-		Updated:        updated,
-		IssueType:      issueTypeName,
-		IsEpic:         isEpic,
-		SprintName:     sprintName,
-		IsActiveSprint: isActiveSprint,
+		ID:                      item.ID,
+		Key:                     item.Key,
+		Summary:                 summary,
+		Status:                  statusName,
+		StatusCategory:          statusCat,
+		Updated:                 updated,
+		IssueType:               issueTypeName,
+		IsEpic:                  isEpic,
+		EpicKey:                 epicKey,
+		EpicSummary:             epicSummary,
+		SprintID:                sprintID,
+		SprintName:              sprintName,
+		IsActiveSprint:          isActiveSprint,
+		OriginalEstimateSeconds: origEstSec,
+		TimeSpentSeconds:        timeSpentSec,
 	}
 	return issue, assigneeAccountID, descriptionRaw
 }
@@ -499,12 +535,34 @@ func (c *Client) queryJiraIssues(creds Creds, jql, fieldsParam string, maxResult
 }
 
 func buildIssueFieldsParam(sprintFieldID string, extra ...string) string {
-	fields := []string{"summary", "status", "updated", "issuetype", "assignee"}
+	fields := []string{"summary", "status", "updated", "issuetype", "assignee", "parent", "timetracking"}
 	if sprintFieldID != "" {
 		fields = append(fields, sprintFieldID)
 	}
 	fields = append(fields, extra...)
 	return strings.Join(fields, ",")
+}
+
+// FormatHoursToJiraDuration converts hours into exact "Xh Ym" / "Xh" / "Ym" format.
+// Never emits "d" so Jira sites with custom hours-per-day settings store the exact duration.
+func FormatHoursToJiraDuration(hours float64) string {
+	if math.IsNaN(hours) || math.IsInf(hours, 0) || hours <= 0 {
+		return ""
+	}
+	mins := int(math.Round(hours * 60))
+	if mins <= 0 {
+		return ""
+	}
+	h := mins / 60
+	m := mins % 60
+	switch {
+	case h > 0 && m > 0:
+		return fmt.Sprintf("%dh %dm", h, m)
+	case h > 0:
+		return fmt.Sprintf("%dh", h)
+	default:
+		return fmt.Sprintf("%dm", m)
+	}
 }
 
 func (c *Client) SearchIssues(creds Creds, query, nextPageToken string) (types.JiraIssuePage, error) {
@@ -1059,10 +1117,13 @@ func (c *Client) resolveIssueID(creds Creds, key string) (int64, string, string,
 }
 
 type tempoWorklogRaw struct {
-	TempoWorklogID   int64  `json:"tempoWorklogId"`
-	Issue            struct {
+	TempoWorklogID int64 `json:"tempoWorklogId"`
+	Issue          struct {
 		ID int64 `json:"id"`
 	} `json:"issue"`
+	Author struct {
+		AccountID string `json:"accountId"`
+	} `json:"author"`
 	TimeSpentSeconds int    `json:"timeSpentSeconds"`
 	StartDate        string `json:"startDate"`
 	StartTime        string `json:"startTime"`
@@ -1241,6 +1302,121 @@ func (c *Client) GetWeekWorklogs(creds Creds, anchorWeekStart string, dailyTarge
 		TodayTotalSeconds:   todayTotal,
 		Days:                days,
 	}, accountID, nil
+}
+
+// GetIssueWorklogs fetches Tempo Cloud v4 worklogs for a single Jira issue, computing
+// total time across all users and returning the current user's worklog items.
+func (c *Client) GetIssueWorklogs(creds Creds, issueKeyOrID string) (types.IssueWorklogsSummary, error) {
+	ref, err := validateIssueRef(issueKeyOrID)
+	if err != nil {
+		return types.IssueWorklogsSummary{}, err
+	}
+	iss, err := c.fetchSingleIssue(creds, ref)
+	if err != nil {
+		return types.IssueWorklogsSummary{}, err
+	}
+	issueID, err := strconv.ParseInt(iss.ID, 10, 64)
+	if err != nil || issueID <= 0 {
+		return types.IssueWorklogsSummary{}, fmt.Errorf("Jira 返回了无效的 issueId：%s", ref)
+	}
+	accountID := strings.TrimSpace(creds.AccountID)
+	if accountID == "" {
+		accountID, _, _, err = c.ResolveMyself(creds)
+		if err != nil {
+			return types.IssueWorklogsSummary{}, err
+		}
+	}
+	token, err := assertTempoToken(creds)
+	if err != nil {
+		return types.IssueWorklogsSummary{}, err
+	}
+
+	var allRaw []tempoWorklogRaw
+	nextURL := fmt.Sprintf("%s/worklogs/issue/%d?limit=1000", c.tempoAPIBase, issueID)
+	for guard := 0; nextURL != "" && guard < 5; guard++ {
+		if !strings.HasPrefix(nextURL, c.tempoAPIBase) {
+			parsed, pErr := url.Parse(nextURL)
+			if pErr != nil || parsed.Scheme != "https" {
+				return types.IssueWorklogsSummary{}, errors.New("Tempo 返回了非法的分页地址")
+			}
+		}
+		req, err := http.NewRequest(http.MethodGet, nextURL, nil)
+		if err != nil {
+			return types.IssueWorklogsSummary{}, err
+		}
+		req.Header.Set("Authorization", "Bearer "+token)
+		req.Header.Set("Accept", "application/json")
+		status, body, err := c.doJSON(req)
+		if err != nil {
+			return types.IssueWorklogsSummary{}, err
+		}
+		if status != http.StatusOK {
+			return types.IssueWorklogsSummary{}, fmt.Errorf("获取任务工时失败（HTTP %d），请检查 Tempo Token", status)
+		}
+		var page tempoListResp
+		if err := json.Unmarshal(body, &page); err != nil {
+			return types.IssueWorklogsSummary{}, errors.New("Tempo 返回了无效的任务工时响应")
+		}
+		allRaw = append(allRaw, page.Results...)
+		nextURL = page.Metadata.Next
+	}
+
+	items := make([]types.WorklogItem, 0)
+	allTotal := 0
+	allCount := 0
+	myTotal := 0
+	myCount := 0
+	for _, raw := range allRaw {
+		allTotal += raw.TimeSpentSeconds
+		allCount++
+		authorID := strings.TrimSpace(raw.Author.AccountID)
+		if authorID == "" || authorID != accountID {
+			continue
+		}
+		st := raw.StartTime
+		if len(st) >= 5 {
+			st = st[:5]
+		} else {
+			st = "09:00"
+		}
+		items = append(items, types.WorklogItem{
+			ID:               raw.TempoWorklogID,
+			IssueID:          issueID,
+			IssueKey:         iss.Key,
+			IssueSummary:     iss.Summary,
+			IssueType:        iss.IssueType,
+			IsEpic:           iss.IsEpic,
+			SprintName:       iss.SprintName,
+			IsActiveSprint:   iss.IsActiveSprint,
+			StartDate:        raw.StartDate,
+			StartTime:        st,
+			TimeSpentSeconds: raw.TimeSpentSeconds,
+			Description:      strings.TrimSpace(raw.Description),
+		})
+		myTotal += raw.TimeSpentSeconds
+		myCount++
+	}
+
+	sort.Slice(items, func(i, j int) bool {
+		if items[i].StartDate != items[j].StartDate {
+			return items[i].StartDate > items[j].StartDate
+		}
+		if items[i].StartTime != items[j].StartTime {
+			return items[i].StartTime > items[j].StartTime
+		}
+		return items[i].ID > items[j].ID
+	})
+
+	return types.IssueWorklogsSummary{
+		IssueKey:                iss.Key,
+		IssueID:                 issueID,
+		MyTotalSeconds:          myTotal,
+		MyCount:                 myCount,
+		AllTotalSeconds:         allTotal,
+		AllCount:                allCount,
+		OriginalEstimateSeconds: iss.OriginalEstimateSeconds,
+		Items:                   items,
+	}, nil
 }
 
 func (c *Client) GetTodayTotalSeconds(creds Creds, todayDate string) (int, error) {

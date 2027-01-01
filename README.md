@@ -37,7 +37,7 @@
 
 - **① 周次切换与本周进度**：快速切换上下周 / 回到本周 / 刷新，自动按 **中国法定节假日与调休（2025–2027）** 计算本周应填目标工时。
 - **② 每日柱状图**：直观展示周一至周日工时与 `7.5h` 目标参考线，法定节假日（如「元旦」）自动标记并从应填天数中剔除。
-- **③ 当日明细与一键补满**：展示选中日期的所有工时记录（活跃 Sprint 自动高亮），右上角提供 **不加班补满（默认 7.5h）**、**加班补满（默认 8.5h）** 和 **`+`** 快速记一笔。
+- **③ 当日明细与一键补满**：展示选中日期的所有工时记录（活跃 Sprint 自动高亮）；工作日右上角提供 **不加班补满（默认 7.5h）**、**加班补满（默认 8.5h）** 和 **`+`** 快速记一笔，法定节假日与周末仅保留 **`+`** 手动录入。
 
 ### 2. 快速填报工时
 
@@ -53,30 +53,40 @@
 
 - **① `+ 新建`**：直接打开新建 Jira 任务弹窗（旁边可切换 `任务` / `Epic` 双视图）。
 - **② 搜索与独立筛选**：支持按单号/标题搜索，`任务`（`未完成` / `全部` / `置顶`）与 `Epic`（`全部` / `置顶`）各自保持独立筛选状态。
-- **③ 行内操作**：活跃 Sprint 自动加底色标识；点击状态可直接流转（触发 Workflow Validator 缺必填字段时自动弹窗补全并一次提交），右侧支持 **置顶**、打开 **评论 / 附件** 弹窗与直接 **记工时**。
+- **③ 行内操作**：活跃 Sprint 自动加底色标识；点击状态可直接流转（完成时若缺少预期工时或必填字段会自动弹窗补全并一次提交），右侧支持 **置顶**、打开 **评论 / 工时 / 附件** 弹窗与直接 **记工时**。
 
 ### 4. 新建 Jira 任务
 
 ![新建任务弹窗标注图](docs/images/05-create-issue.png)
 
-- **① 项目与类型**：自动记住上次选择的项目与 Issue 类型，并根据 Jira `createmeta` 动态渲染必填自定义字段。
-- **② Epic 与智能 Sprint 推荐**：支持关联 Epic；Sprint 下拉框自动按你近期参与的看板与迭代将「当前进行中 / 下一期」排在最前。若 Create Screen 未挂 Sprint 字段，会自动回退到 Agile API 完成关联。
-- **③ 描述与创建**：描述支持 Markdown（自动转换为 Jira ADF），默认勾选 **指派给我**，支持 `Ctrl+↵` 直接创建。
+- **① 项目、类型与预期工时**：自动记住上次选择的项目与类型，支持在创建时同步填写预期工时与必填任务属性。
+- **② Epic 与智能 Sprint 推荐**：支持关联 Epic；Sprint 下拉框优先推荐你近期参与的「当前进行中 / 下一期」迭代（Create Screen 未挂对应字段时自动回退补齐）。
+- **③ 描述与创建**：描述支持 Markdown 自动转 Jira ADF，默认指派给自己，支持 `Ctrl+↵` 快速提交。
 
-### 5. 富文本评论与通用文件附件
+### 5. 任务协作：评论、工时、附件与字段
 
 ![富文本评论弹窗标注图](docs/images/06-comments.png)
 
-- **① 状态流转与「字段」编辑**：顶部可直接切换任务状态，点 **字段** 随时编辑 Jira 自定义字段。
-- **② `评论 | 附件` 切换**：弹窗顶部一键切换评论区与文件附件区，实时显示数量。
+- **① 状态流转与「字段」入口**：顶部可直接切换任务状态，点 **字段** 打开统一编辑弹窗。
+- **② `评论 | 工时 | 附件` 三标签切换**：弹窗顶部一键切换评论、单任务工时明细与文件附件，实时显示数量。
 - **③ 所见即所得编辑器**：基于 TipTap，粘贴 Markdown 自动转换，支持粘贴/上传截图并点击放大预览，支持新增、编辑、行内删除与 **展开编辑**。
+
+![单任务工时明细标注图](docs/images/08-issue-worklogs.png)
+
+- **① 单任务进度与补记**：汇总当前任务累计已记工时与预期工时进度，支持直接 **`+ 记一笔`**。
+- **② 完整工时明细**：按时间倒序查看该任务全部工时记录，悬停即可编辑或删除。
+
+![统一字段与规划编辑弹窗标注图](docs/images/09-edit-fields.png)
+
+- **① 一站式属性与规划编辑**：在 **字段** 弹窗内集中修改任务标题、Epic、Sprint、预期工时及常用 Jira 字段。
+- **② 按需提交保存**：仅提交实际修改过的项，保存后列表与当前窗口状态即时同步。
 
 ![通用文件附件管理标注图](docs/images/07-attachments.png)
 
 - **① 拖拽 / 选择上传**：支持任意类型文件（PDF、Word、日志、压缩包、图片等），单文件最大 **50 MB**。
 - **② 附件列表**：图片点击直接灯箱预览，其它文件点击下载（保留中文文件名）；悬停支持下载与行内 **确认删除**。
 
-### 6. 内置本地 MCP 服务（20 个工具）
+### 6. 内置本地 MCP 服务（21 个工具）
 
 在 **设置 → AI 与 MCP** 开启后，Workdeck 会自动检测并安全合并 Windows 与 WSL2 环境中已安装的 **4 类客户端**（不覆盖你原有的其他 MCP 配置）：
 
@@ -87,8 +97,8 @@
 | **OpenCode** | `~/.config/opencode/opencode.json(c)` | `~/.config/opencode/opencode.json(c)` |
 | **Copilot** | `%APPDATA%\Code\User\mcp.json` / `~/.copilot/mcp-config.json` | `~/.vscode-server/data/User/mcp.json` / `~/.copilot/mcp-config.json` |
 
-- **20 个带标准 `annotations` 的工具**：
-  - **工时（Tempo）**：`get_week_worklogs`、`log_work`、`update_worklog`、`delete_worklog`
+- **21 个带标准 `annotations` 的工具**：
+  - **工时（Tempo）**：`get_week_worklogs`、`get_issue_worklogs`、`log_work`、`update_worklog`、`delete_worklog`
   - **任务与创建（Jira）**：`list_my_issues`、`get_issue`、`get_create_meta`、`get_recommended_sprints`、`create_issue`
   - **字段与状态**：`get_issue_edit_fields`、`update_issue_fields`、`get_issue_transitions`、`transition_issue`
   - **评论（Markdown 自动转 ADF）**：`list_issue_comments`、`add_issue_comment`、`update_issue_comment`、`delete_issue_comment`
@@ -116,6 +126,6 @@ npm run build:win   # 构建前端并交叉编译单文件 release/Workdeck.exe
 仓库已配置 [release.yml](.github/workflows/release.yml)。推送 `v*` 标签后，GitHub Actions 会自动执行前后端检查、打包干净的 `Workdeck.exe` 并发布 GitHub Release：
 
 ```bash
-git tag v1.0.0
-git push origin v1.0.0
+git tag v1.0.1
+git push origin v1.0.1
 ```

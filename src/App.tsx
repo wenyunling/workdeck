@@ -30,9 +30,11 @@ interface ToastState {
 
 interface PendingTransitionState {
   issueKey: string;
+  issue?: JiraIssue;
   transition: JiraTransition;
   mode: 'transition' | 'edit' | 'edit-only';
   hintMessage?: string;
+  myLoggedSeconds?: number;
 }
 
 const ALL_SCOPE_PAGE_SIZE = 10;
@@ -63,18 +65,26 @@ function resolveSelectedDateForWeek(targetWeekStart: string, preferredDate?: str
   return today >= bounds.weekStart && today <= bounds.weekEnd ? today : bounds.weekStart;
 }
 
-function patchIssueStatus(list: JiraIssue[], updated: JiraIssue): JiraIssue[] {
+function mergeIssueMetadata(it: JiraIssue, updated: JiraIssue): JiraIssue {
+  return {
+    ...it,
+    summary: updated.summary || it.summary,
+    status: updated.status,
+    statusCategory: updated.statusCategory,
+    updated: updated.updated,
+    epicKey: updated.epicKey,
+    epicSummary: updated.epicSummary,
+    sprintId: updated.sprintId,
+    sprintName: updated.sprintName,
+    isActiveSprint: updated.isActiveSprint,
+    originalEstimateSeconds: updated.originalEstimateSeconds,
+    timeSpentSeconds: updated.timeSpentSeconds,
+  };
+}
+
+function patchIssueData(list: JiraIssue[], updated: JiraIssue): JiraIssue[] {
   const upperKey = updated.key.toUpperCase();
-  return list.map((it) =>
-    it.key.toUpperCase() === upperKey
-      ? {
-          ...it,
-          status: updated.status,
-          statusCategory: updated.statusCategory,
-          updated: updated.updated,
-        }
-      : it,
-  );
+  return list.map((it) => (it.key.toUpperCase() === upperKey ? mergeIssueMetadata(it, updated) : it));
 }
 
 export function App() {
@@ -127,6 +137,7 @@ export function App() {
   const [commentModalIssue, setCommentModalIssue] = useState<JiraIssue | null>(null);
   const [pendingTransition, setPendingTransition] = useState<PendingTransitionState | null>(null);
   const [mcpStatus, setMcpStatus] = useState<MCPStatus | null>(null);
+  const [worklogsRefreshKey, setWorklogsRefreshKey] = useState(0);
 
   const [toast, setToast] = useState<ToastState | null>(null);
   const toastTimerRef = useRef<number | null>(null);
@@ -436,6 +447,7 @@ export function App() {
       setSelectedDate(payload.startDate);
       await loadWeek(weekStart, { silent: true });
     }
+    setWorklogsRefreshKey((k) => k + 1);
     void loadRecentIssues();
     showToast('已记录工时');
   };
@@ -461,6 +473,7 @@ export function App() {
       setSelectedDate(payload.startDate);
       await loadWeek(weekStart, { silent: true });
     }
+    setWorklogsRefreshKey((k) => k + 1);
     showToast('已更新工时记录');
   };
 
@@ -469,6 +482,7 @@ export function App() {
       await api.deleteWorklog(id);
       weekCacheRef.current.delete(weekStart);
       await loadWeek(weekStart, { silent: true });
+      setWorklogsRefreshKey((k) => k + 1);
       void loadRecentIssues();
       showToast('已删除工时记录');
     } catch (err) {
@@ -524,57 +538,60 @@ export function App() {
     [api],
   );
 
+  const syncIssueAcrossLists = useCallback(
+    (updated: JiraIssue, persistPinned = true) => {
+      const upperKey = updated.key.toUpperCase();
+      setIssues((prev) => patchIssueData(prev, updated));
+      setUnfilteredOpenIssues((prev) => patchIssueData(prev, updated));
+      setAllIssues((prev) => patchIssueData(prev, updated));
+      setEpicIssues((prev) => patchIssueData(prev, updated));
+      setRecentIssues((prev) => patchIssueData(prev, updated));
+
+      setCommentModalIssue((prev) =>
+        prev && prev.key.toUpperCase() === upperKey ? mergeIssueMetadata(prev, updated) : prev,
+      );
+
+      if (persistPinned && settings.pinnedIssues.some((p) => p.key.toUpperCase() === upperKey)) {
+        const nextPinned = patchIssueData(settings.pinnedIssues, updated);
+        setSettings((prev) => ({ ...prev, pinnedIssues: nextPinned }));
+        void api
+          .saveSettings({ pinnedIssues: nextPinned })
+          .then((saved) => setSettings(saved))
+          .catch(() => {
+            // keep local optimistic metadata update
+          });
+      }
+    },
+    [api, settings.pinnedIssues],
+  );
+
   const executeTransition = useCallback(
     async (
       issueKey: string,
       transitionId: string,
       fields?: Record<string, unknown>,
       editFields?: Record<string, unknown>,
+      meta?: { toStatus?: string; toStatusCategory?: string },
     ) => {
-      const updated = await api.transitionIssue(issueKey, transitionId, fields, editFields);
-      const upperKey = issueKey.toUpperCase();
-
-      setIssues((prev) => patchIssueStatus(prev, updated));
-      setUnfilteredOpenIssues((prev) => patchIssueStatus(prev, updated));
-      setAllIssues((prev) => patchIssueStatus(prev, updated));
-      setEpicIssues((prev) => patchIssueStatus(prev, updated));
-      setRecentIssues((prev) => patchIssueStatus(prev, updated));
-
-      setCommentModalIssue((prev) =>
-        prev && prev.key.toUpperCase() === upperKey
-          ? {
-              ...prev,
-              status: updated.status,
-              statusCategory: updated.statusCategory,
-              updated: updated.updated,
-            }
-          : prev,
-      );
-
-      if (settings.pinnedIssues.some((p) => p.key.toUpperCase() === upperKey)) {
-        const nextPinned = patchIssueStatus(settings.pinnedIssues, updated);
-        setSettings((prev) => ({ ...prev, pinnedIssues: nextPinned }));
-        try {
-          const saved = await api.saveSettings({ pinnedIssues: nextPinned });
-          setSettings(saved);
-        } catch {
-          // keep local optimistic status update
-        }
-      }
-
+      const updated = await api.transitionIssue(issueKey, transitionId, fields, editFields, meta);
+      syncIssueAcrossLists(updated);
       showToast(`${issueKey} 状态已切至「${updated.status}」`);
     },
-    [api, settings.pinnedIssues, showToast],
+    [api, showToast, syncIssueAcrossLists],
   );
 
   const handleTransitionSelect = useCallback(
     async (issueKey: string, transition: JiraTransition) => {
+      const meta = {
+        toStatus: transition.toStatus,
+        toStatusCategory: transition.toStatusCategory,
+      };
       if (transition.fields && transition.fields.length > 0) {
         setPendingTransition({ issueKey, transition, mode: 'transition' });
         return;
       }
       try {
-        await executeTransition(issueKey, transition.id);
+        await executeTransition(issueKey, transition.id, undefined, undefined, meta);
       } catch (err) {
         if (
           err instanceof ApiError &&
@@ -582,16 +599,24 @@ export function App() {
           err.requiredEditFields &&
           err.requiredEditFields.length > 0
         ) {
+          const req = err.requiredEditFields;
+          const isStandardDonePrecheck = req.every((f) => {
+            if (f.key === 'timetracking' || f.schemaType === 'estimate') return true;
+            const ln = f.name.trim().toLowerCase();
+            return ln === '任务类型' || ln === 'task' || ln === 'task type';
+          });
           setPendingTransition({
             issueKey,
             mode: 'edit',
-            hintMessage:
-              err.requiredEditFields.length === 1
-                ? `切换至「${transition.toStatus}」前需选择「${err.requiredEditFields[0].name}」`
-                : `切换至「${transition.toStatus}」前需补全以下字段`,
+            myLoggedSeconds: err.myLoggedSeconds,
+            hintMessage: isStandardDonePrecheck
+              ? undefined
+              : req.length === 1
+                ? `需填写「${req[0].name}」`
+                : '需补全以下字段',
             transition: {
               ...transition,
-              fields: err.requiredEditFields,
+              fields: req,
             },
           });
           return;
@@ -606,19 +631,22 @@ export function App() {
   const handleOpenEditFields = useCallback(
     async (issue: JiraIssue) => {
       try {
-        const fields = await api.getIssueEditFields(issue.key);
-        if (fields.length === 0) {
-          showToast('当前任务没有可编辑的自定义字段');
-          return;
-        }
+        const [detail, wlSummary] = await Promise.all([
+          api.getIssueDetail(issue.key),
+          api.getIssueWorklogs(issue.key).catch(() => null),
+        ]);
+        syncIssueAcrossLists(detail, false);
+        const fields = detail.editFields ?? [];
         setPendingTransition({
-          issueKey: issue.key,
+          issueKey: detail.key,
+          issue: detail,
+          myLoggedSeconds: wlSummary?.myTotalSeconds,
           mode: 'edit-only',
           transition: {
             id: '__edit__',
             name: '编辑字段',
-            toStatus: issue.status,
-            toStatusCategory: issue.statusCategory,
+            toStatus: detail.status,
+            toStatusCategory: detail.statusCategory,
             fields,
           },
         });
@@ -626,7 +654,7 @@ export function App() {
         showToast(err instanceof Error ? err.message : '获取可编辑字段失败', 'error');
       }
     },
-    [api, showToast],
+    [api, showToast, syncIssueAcrossLists],
   );
 
   const handleCreateIssue = useCallback(
@@ -816,11 +844,28 @@ export function App() {
         <IssueCommentsModal
           issue={commentModalIssue}
           currentAccountId={settings.accountId}
+          worklogsRefreshKey={worklogsRefreshKey}
           onClose={() => setCommentModalIssue(null)}
           onLoadTransitions={handleLoadTransitions}
           onSelectTransition={handleTransitionSelect}
           onOpenEditFields={(iss) => void handleOpenEditFields(iss)}
           onLoadComments={(key) => api.getIssueComments(key)}
+          onLoadWorklogs={(key) => api.getIssueWorklogs(key)}
+          onLogWorkForIssue={(iss) =>
+            setModalState({
+              mode: 'create',
+              initialDate: selectedDate,
+              initialIssue: iss,
+            })
+          }
+          onEditWorklog={(item) =>
+            setModalState({
+              mode: 'edit',
+              initialDate: item.startDate,
+              editingItem: item,
+            })
+          }
+          onDeleteWorklog={handleDeleteWorklog}
           onLoadAttachments={(key) => api.listIssueAttachments(key)}
           onUploadAttachment={(key, file) => api.uploadIssueAttachment(key, file)}
           onDeleteAttachment={(key, id) => api.deleteIssueAttachment(key, id)}
@@ -838,13 +883,30 @@ export function App() {
       {pendingTransition && (
         <TransitionFieldsModal
           issueKey={pendingTransition.issueKey}
+          issue={pendingTransition.issue}
           transition={pendingTransition.transition}
           mode={pendingTransition.mode}
           hintMessage={pendingTransition.hintMessage}
+          epicIssues={epicIssues}
+          onSearchEpics={handleSearchEpics}
+          onLoadSprints={(pk, q) => api.getRecommendedSprints(pk, q)}
+          myLoggedSeconds={pendingTransition.myLoggedSeconds}
           onClose={() => setPendingTransition(null)}
+          onSubmitEdit={async (input) => {
+            if (Object.keys(input).length === 0) return;
+            const updated = await api.updateIssueFields(pendingTransition.issueKey, input);
+            syncIssueAcrossLists(updated);
+            setWorklogsRefreshKey((k) => k + 1);
+            showToast(`已更新 ${pendingTransition.issueKey} 字段`);
+          }}
           onSubmit={async (fields) => {
+            const meta = {
+              toStatus: pendingTransition.transition.toStatus,
+              toStatusCategory: pendingTransition.transition.toStatusCategory,
+            };
             if (pendingTransition.mode === 'edit-only') {
-              await api.updateIssueFields(pendingTransition.issueKey, fields);
+              const updated = await api.updateIssueFields(pendingTransition.issueKey, { fields });
+              syncIssueAcrossLists(updated);
               showToast(`已更新 ${pendingTransition.issueKey} 字段`);
               return;
             }
@@ -854,6 +916,7 @@ export function App() {
                 pendingTransition.transition.id,
                 undefined,
                 fields,
+                meta,
               );
               return;
             }
@@ -861,6 +924,8 @@ export function App() {
               pendingTransition.issueKey,
               pendingTransition.transition.id,
               fields,
+              undefined,
+              meta,
             );
           }}
         />

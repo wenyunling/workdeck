@@ -83,6 +83,17 @@ export function formatHoursFixed(seconds: number): string {
   return `${(Math.round(hours * 10) / 10).toFixed(1)}h`;
 }
 
+/** Converts hours into exact Jira duration ("Xh Ym" / "Xh" / "Ym"), never emitting "d". */
+export function formatHoursToJiraDuration(hours: number): string {
+  if (!Number.isFinite(hours) || hours <= 0) return '';
+  const totalMinutes = Math.max(1, Math.round(hours * 60));
+  const h = Math.floor(totalMinutes / 60);
+  const m = totalMinutes % 60;
+  if (h > 0 && m > 0) return `${h}h ${m}m`;
+  if (h > 0) return `${h}h`;
+  return `${m}m`;
+}
+
 export function parseDurationToSeconds(hours: number): number {
   if (!Number.isFinite(hours) || hours <= 0) {
     throw new Error('工时必须大于 0');

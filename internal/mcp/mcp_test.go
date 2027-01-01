@@ -22,8 +22,8 @@ import (
 
 func TestBuildToolsAnnotations(t *testing.T) {
 	tools := BuildTools(BackendDeps{})
-	if len(tools) != 20 {
-		t.Fatalf("expected 20 tools, got %d", len(tools))
+	if len(tools) != 21 {
+		t.Fatalf("expected 21 tools, got %d", len(tools))
 	}
 
 	expected := map[string]struct {
@@ -34,6 +34,7 @@ func TestBuildToolsAnnotations(t *testing.T) {
 		"get_week_worklogs":       {true, false, true},
 		"list_my_issues":          {true, false, true},
 		"get_issue":               {true, false, true},
+		"get_issue_worklogs":      {true, false, true},
 		"get_create_meta":         {true, false, true},
 		"get_recommended_sprints": {true, false, true},
 		"get_issue_edit_fields":   {true, false, true},
@@ -545,6 +546,153 @@ func TestMCPAttachmentToolsAndWSLPathTranslation(t *testing.T) {
 	}
 	if deletedID != "701" {
 		t.Fatalf("expected deleted 701, got %q", deletedID)
+	}
+}
+
+func TestMCPWorklogsCreateAndPlanningTools(t *testing.T) {
+	var createdFields map[string]any
+	var updatedFields map[string]any
+	var backlogIssues []string
+	ts := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/rest/api/3/field":
+			_ = json.NewEncoder(w).Encode([]map[string]any{
+				{"id": "customfield_10020", "name": "Sprint", "schema": map[string]any{"custom": "com.pyxis.greenhopper.jira:gh-sprint"}},
+			})
+		case r.Method == http.MethodGet && r.URL.Path == "/rest/api/3/issue/CORE-9":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"id":  "9009",
+				"key": "CORE-9",
+				"fields": map[string]any{
+					"summary":      "Planning task",
+					"status":       map[string]any{"name": "In Progress", "statusCategory": map[string]any{"key": "indeterminate"}},
+					"timetracking": map[string]any{"originalEstimateSeconds": 7200, "timeSpentSeconds": 3600},
+				},
+			})
+		case r.Method == http.MethodGet && r.URL.Path == "/worklogs/issue/9009":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"results": []map[string]any{
+					{
+						"tempoWorklogId":   1,
+						"issue":            map[string]any{"id": 9009},
+						"author":           map[string]any{"accountId": "acc-1"},
+						"timeSpentSeconds": 3600,
+						"startDate":        "2026-12-30",
+						"startTime":        "09:00:00",
+						"description":      "My work",
+					},
+					{
+						"tempoWorklogId":   2,
+						"issue":            map[string]any{"id": 9009},
+						"author":           map[string]any{"accountId": "acc-2"},
+						"timeSpentSeconds": 1800,
+						"startDate":        "2026-12-30",
+						"startTime":        "10:00:00",
+						"description":      "Peer work",
+					},
+				},
+			})
+		case r.Method == http.MethodPost && r.URL.Path == "/rest/api/3/issue":
+			var body map[string]any
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			createdFields = body["fields"].(map[string]any)
+			w.WriteHeader(http.StatusCreated)
+			_ = json.NewEncoder(w).Encode(map[string]any{"id": "9010", "key": "CORE-10"})
+		case r.Method == http.MethodGet && r.URL.Path == "/rest/api/3/issue/CORE-10":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"id":  "9010",
+				"key": "CORE-10",
+				"fields": map[string]any{
+					"summary":      "New task",
+					"status":       map[string]any{"name": "To Do", "statusCategory": map[string]any{"key": "new"}},
+					"timetracking": map[string]any{"originalEstimateSeconds": 27000},
+				},
+			})
+		case r.Method == http.MethodPut && r.URL.Path == "/rest/api/3/issue/CORE-9":
+			var body map[string]any
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			updatedFields = map[string]any{}
+			if f, ok := body["fields"].(map[string]any); ok {
+				for k, v := range f {
+					updatedFields[k] = v
+				}
+			}
+			if upd, ok := body["update"].(map[string]any); ok {
+				if ttList, ok := upd["timetracking"].([]any); ok && len(ttList) > 0 {
+					if editObj, ok := ttList[0].(map[string]any)["edit"].(map[string]any); ok {
+						updatedFields["timetracking"] = editObj
+					}
+				}
+			}
+			w.WriteHeader(http.StatusNoContent)
+		case r.Method == http.MethodPost && r.URL.Path == "/rest/agile/1.0/backlog/issue":
+			var body struct {
+				Issues []string `json:"issues"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			backlogIssues = body.Issues
+			w.WriteHeader(http.StatusNoContent)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer ts.Close()
+
+	client := jiratempo.NewClientWithBase(ts.URL)
+	client.SetHTTPClient(ts.Client())
+	tools := BuildTools(BackendDeps{
+		GetCredsAndSettings: func() (types.TempoSettings, jiratempo.Creds) {
+			return types.TempoSettings{}, jiratempo.Creds{
+				JiraURL:    ts.URL,
+				JiraEmail:  "dev@example.com",
+				JiraToken:  "tok",
+				TempoToken: "tt",
+				AccountID:  "acc-1",
+			}
+		},
+		Client: client,
+	})
+	toolMap := map[string]ToolDef{}
+	for _, td := range tools {
+		toolMap[td.Name] = td
+	}
+
+	// get_issue_worklogs
+	wlRes, err := toolMap["get_issue_worklogs"].Handler(context.Background(), map[string]any{"issueKey": "CORE-9"})
+	if err != nil {
+		t.Fatalf("get_issue_worklogs failed: %v", err)
+	}
+	wl := wlRes.(types.IssueWorklogsSummary)
+	if wl.MyTotalSeconds != 3600 || wl.AllTotalSeconds != 5400 || wl.MyCount != 1 || wl.AllCount != 2 || len(wl.Items) != 1 {
+		t.Fatalf("unexpected worklogs summary: %+v", wl)
+	}
+
+	// create_issue with originalEstimateHours
+	if _, err := toolMap["create_issue"].Handler(context.Background(), map[string]any{
+		"projectKey":            "CORE",
+		"summary":               "New task",
+		"originalEstimateHours": 7.5,
+	}); err != nil {
+		t.Fatalf("create_issue failed: %v", err)
+	}
+	tt, _ := createdFields["timetracking"].(map[string]any)
+	if tt["originalEstimate"] != "7h 30m" {
+		t.Fatalf("expected originalEstimate 7h 30m, got %#v", createdFields["timetracking"])
+	}
+
+	// update_issue_fields with epicKey, sprintId=0 (backlog), originalEstimateHours (without fields object!)
+	if _, err := toolMap["update_issue_fields"].Handler(context.Background(), map[string]any{
+		"issueKey":              "CORE-9",
+		"epicKey":               "CORE-100",
+		"sprintId":              float64(0),
+		"originalEstimateHours": 2.5,
+	}); err != nil {
+		t.Fatalf("update_issue_fields failed: %v", err)
+	}
+	parent, _ := updatedFields["parent"].(map[string]any)
+	updTT, _ := updatedFields["timetracking"].(map[string]any)
+	if parent["key"] != "CORE-100" || updTT["originalEstimate"] != "2h 30m" || len(backlogIssues) != 1 || backlogIssues[0] != "CORE-9" {
+		t.Fatalf("unexpected planning update: fields=%#v backlog=%v", updatedFields, backlogIssues)
 	}
 }
 

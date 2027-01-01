@@ -11,6 +11,7 @@ import {
 } from 'lucide-react';
 import type { JiraIssue, WorklogItem } from '../shared/types';
 import { formatHours, pad2, parseDurationToSeconds } from '../shared/dateUtils';
+import { inspectDate } from '../shared/holiday';
 import { DatePickerPopover } from './DatePickerPopover';
 import { isEpicOrPublic } from './TasksView';
 
@@ -193,6 +194,8 @@ export const LogWorkModal: React.FC<LogWorkModalProps> = ({
           e.stopPropagation();
           setPickerOpen(false);
         } else if (!submitting) {
+          e.preventDefault();
+          e.stopPropagation();
           onClose();
         }
       }
@@ -355,7 +358,13 @@ export const LogWorkModal: React.FC<LogWorkModalProps> = ({
   const overtimeFillSeconds = Math.max(0, overtimeTargetSeconds - baseDaySeconds);
   const overtimeFillHours = Math.min(24, Math.round((overtimeFillSeconds / 3600) * 100) / 100);
 
-  const showFillRow = normalFillHours > 0 || overtimeFillHours > 0;
+  const isStartDateWorkday = useMemo(() => {
+    const trimmed = startDate.trim();
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(trimmed)) return true;
+    return inspectDate(trimmed).isWorkday;
+  }, [startDate]);
+
+  const showFillRow = isStartDateWorkday && (normalFillHours > 0 || overtimeFillHours > 0);
 
   const numericHours = Number(hoursStr);
   const hasSelection = Boolean(selectedIssue || manualKey);
@@ -523,7 +532,7 @@ export const LogWorkModal: React.FC<LogWorkModalProps> = ({
       role="dialog"
       aria-modal="true"
       aria-labelledby="log-modal-title"
-      className="fixed inset-0 z-50 flex items-center justify-center bg-zinc-950/22 p-4"
+      className="fixed inset-0 z-[70] flex items-center justify-center bg-zinc-950/22 p-4"
       onMouseDown={(e) => {
         if (e.target === e.currentTarget && !submitting) onClose();
       }}
@@ -550,6 +559,7 @@ export const LogWorkModal: React.FC<LogWorkModalProps> = ({
 
         {/* Form Body */}
         <form
+          noValidate
           onSubmit={handleSubmit}
           onKeyDown={(e) => {
             if ((e.metaKey || e.ctrlKey) && e.key === 'Enter' && !submitting) {
@@ -819,8 +829,8 @@ export const LogWorkModal: React.FC<LogWorkModalProps> = ({
                 <input
                   id="modal-hours"
                   type="number"
-                  step="0.25"
-                  min="0.25"
+                  step="any"
+                  min="0.01"
                   max="24"
                   value={hoursStr}
                   onChange={(e) => setHoursStr(e.target.value)}

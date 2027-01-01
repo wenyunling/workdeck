@@ -9,8 +9,13 @@ export interface JiraIssue {
   updated?: string;
   issueType?: string;
   isEpic?: boolean;
+  epicKey?: string;
+  epicSummary?: string;
+  sprintId?: number;
   sprintName?: string;
   isActiveSprint?: boolean;
+  originalEstimateSeconds?: number;
+  timeSpentSeconds?: number;
   lastLoggedDate?: string;
   hintLabel?: string;
 }
@@ -91,7 +96,33 @@ export interface JiraCreateIssueInput {
   assignToMe?: boolean;
   epicKey?: string;
   sprintId?: number;
+  originalEstimateHours?: number;
   fields?: Record<string, unknown>;
+}
+
+export interface IssueWorklogsSummary {
+  issueKey: string;
+  issueId: number;
+  myTotalSeconds: number;
+  myCount: number;
+  allTotalSeconds: number;
+  allCount: number;
+  originalEstimateSeconds?: number;
+  items: WorklogItem[];
+}
+
+export interface JiraUpdateIssueInput {
+  summary?: string;
+  fields?: Record<string, unknown>;
+  epicKey?: string; // "" clears parent
+  sprintId?: number; // 0 moves to backlog
+  originalEstimateHours?: number; // <= 0 clears estimate
+}
+
+export interface JiraIssueDetail extends JiraIssue {
+  description?: string;
+  fields?: Record<string, unknown>;
+  editFields?: JiraTransitionField[];
 }
 
 export interface MCPClientSyncResult {
@@ -269,15 +300,18 @@ export interface DesktopApi {
     maxResults?: number,
   ): Promise<JiraIssuePage>;
   getRecentIssues(): Promise<JiraIssue[]>;
+  getIssueDetail(issueKey: string): Promise<JiraIssueDetail>;
+  getIssueWorklogs(issueKey: string): Promise<IssueWorklogsSummary>;
   getIssueTransitions(issueKey: string): Promise<JiraTransition[]>;
   transitionIssue(
     issueKey: string,
     transitionId: string,
     fields?: Record<string, unknown>,
     editFields?: Record<string, unknown>,
+    meta?: { toStatus?: string; toStatusCategory?: string },
   ): Promise<JiraIssue>;
   getIssueEditFields(issueKey: string): Promise<JiraTransitionField[]>;
-  updateIssueFields(issueKey: string, fields: Record<string, unknown>): Promise<JiraIssue>;
+  updateIssueFields(issueKey: string, input: JiraUpdateIssueInput): Promise<JiraIssue>;
   getCreateMeta(projectKey?: string, issueTypeId?: string): Promise<JiraCreateMeta>;
   getRecommendedSprints(projectKey?: string, query?: string): Promise<JiraSprintOption[]>;
   createIssue(input: JiraCreateIssueInput): Promise<JiraIssue>;

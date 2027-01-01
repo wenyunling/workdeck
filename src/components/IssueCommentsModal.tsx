@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertCircle,
+  Clock,
   Download,
   File as FileIcon,
   FileText,
@@ -11,6 +12,7 @@ import {
   Minimize2,
   Paperclip,
   Pencil,
+  Plus,
   RefreshCw,
   SlidersHorizontal,
   Trash2,
@@ -19,15 +21,23 @@ import {
 } from 'lucide-react';
 import type { JSONContent } from '@tiptap/react';
 import type {
+  IssueWorklogsSummary,
   JiraAttachment,
   JiraAttachmentUploadResult,
   JiraComment,
   JiraCommentList,
   JiraIssue,
   JiraTransition,
+  WorklogItem,
 } from '../shared/types';
 import { adfToTiptap, docHasMedia, plainTextToTiptap, tiptapToAdf } from '../shared/adf';
-import { pad2 } from '../shared/dateUtils';
+import {
+  formatDateShort,
+  formatHours,
+  getIsoWeekday,
+  getWeekdayLabel,
+  pad2,
+} from '../shared/dateUtils';
 import { StatusDropdown } from './StatusDropdown';
 import {
   RichCommentEditor,
@@ -39,11 +49,16 @@ import {
 interface IssueCommentsModalProps {
   issue: JiraIssue;
   currentAccountId?: string;
+  worklogsRefreshKey?: number;
   onClose: () => void;
   onLoadTransitions: (issueKey: string) => Promise<JiraTransition[]>;
   onSelectTransition: (issueKey: string, transition: JiraTransition) => Promise<void> | void;
   onOpenEditFields?: (issue: JiraIssue) => void;
   onLoadComments: (issueKey: string) => Promise<JiraCommentList>;
+  onLoadWorklogs?: (issueKey: string) => Promise<IssueWorklogsSummary>;
+  onLogWorkForIssue?: (issue: JiraIssue) => void;
+  onEditWorklog?: (item: WorklogItem) => void;
+  onDeleteWorklog?: (id: number) => Promise<void> | void;
   onLoadAttachments?: (issueKey: string) => Promise<JiraAttachment[]>;
   onUploadAttachment?: (issueKey: string, file: File) => Promise<JiraAttachmentUploadResult>;
   onDeleteAttachment?: (issueKey: string, attachmentId: string) => Promise<void>;
@@ -57,6 +72,17 @@ interface IssueCommentsModalProps {
   ) => Promise<JiraComment>;
   onDeleteComment: (issueKey: string, commentId: string) => Promise<void>;
   onToast: (message: string, tone?: 'ok' | 'error') => void;
+}
+
+function formatWorklogDate(dateStr: string): string {
+  try {
+    const short = formatDateShort(dateStr);
+    const wd = getWeekdayLabel(getIsoWeekday(dateStr));
+    const [m, d] = short.split('/');
+    return `${pad2(Number(m))}/${pad2(Number(d))} ${wd}`;
+  } catch {
+    return dateStr;
+  }
 }
 
 function formatFileSize(bytes: number): string {
@@ -110,11 +136,16 @@ const EMPTY_DOC: JSONContent = { type: 'doc', content: [{ type: 'paragraph' }] }
 export const IssueCommentsModal: React.FC<IssueCommentsModalProps> = ({
   issue,
   currentAccountId,
+  worklogsRefreshKey,
   onClose,
   onLoadTransitions,
   onSelectTransition,
   onOpenEditFields,
   onLoadComments,
+  onLoadWorklogs,
+  onLogWorkForIssue,
+  onEditWorklog,
+  onDeleteWorklog,
   onLoadAttachments,
   onUploadAttachment,
   onDeleteAttachment,
@@ -130,7 +161,7 @@ export const IssueCommentsModal: React.FC<IssueCommentsModalProps> = ({
   }, []);
   const submitShortcutLabel = isMac ? '⌘↵' : 'Ctrl+↵';
 
-  const [activeTab, setActiveTab] = useState<'comments' | 'attachments'>('comments');
+  const [activeTab, setActiveTab] = useState<'comments' | 'worklogs' | 'attachments'>('comments');
 
   const [comments, setComments] = useState<JiraComment[]>([]);
   const [total, setTotal] = useState(0);
@@ -139,6 +170,14 @@ export const IssueCommentsModal: React.FC<IssueCommentsModalProps> = ({
   const [loading, setLoading] = useState(true);
   const [refreshing, setRefreshing] = useState(false);
   const [loadError, setLoadError] = useState<string | null>(null);
+
+  // Worklogs state
+  const [worklogSummary, setWorklogSummary] = useState<IssueWorklogsSummary | null>(null);
+  const [worklogsLoading, setWorklogsLoading] = useState(false);
+  const [worklogsError, setWorklogsError] = useState<string | null>(null);
+  const [confirmDeleteWorklogId, setConfirmDeleteWorklogId] = useState<number | null>(null);
+  const [deletingWorklogId, setDeletingWorklogId] = useState<number | null>(null);
+  const hasLoadedWorklogsOnceRef = useRef(false);
 
   // Attachments state
   const [attachments, setAttachments] = useState<JiraAttachment[]>([]);
@@ -234,14 +273,65 @@ export const IssueCommentsModal: React.FC<IssueCommentsModalProps> = ({
     [issue.key, onLoadAttachments],
   );
 
+  const fetchWorklogs = useCallback(
+    async (silent = false) => {
+      if (!onLoadWorklogs) return;
+      if (!silent) setWorklogsLoading(true);
+      setWorklogsError(null);
+      try {
+        const res = await onLoadWorklogs(issue.key);
+        setWorklogSummary(res);
+      } catch (err) {
+        setWorklogsError(err instanceof Error ? err.message : '加载工时记录失败');
+      } finally {
+        hasLoadedWorklogsOnceRef.current = true;
+        setWorklogsLoading(false);
+      }
+    },
+    [issue.key, onLoadWorklogs],
+  );
+
   useEffect(() => {
     void fetchComments(false);
     void fetchAttachments(false);
   }, [fetchAttachments, fetchComments]);
 
+  useEffect(() => {
+    void fetchWorklogs(hasLoadedWorklogsOnceRef.current);
+  }, [fetchWorklogs, worklogsRefreshKey]);
+
   const handleRefreshAll = useCallback(async () => {
-    await Promise.allSettled([fetchComments(true), fetchAttachments(true)]);
-  }, [fetchAttachments, fetchComments]);
+    await Promise.allSettled([fetchComments(true), fetchWorklogs(true), fetchAttachments(true)]);
+  }, [fetchAttachments, fetchComments, fetchWorklogs]);
+
+  const handleDeleteWorklogItem = useCallback(
+    async (id: number) => {
+      if (!onDeleteWorklog || deletingWorklogId !== null) return;
+      setDeletingWorklogId(id);
+      setActionError(null);
+      try {
+        await onDeleteWorklog(id);
+        setConfirmDeleteWorklogId(null);
+        await fetchWorklogs(true);
+      } catch (err) {
+        setActionError(err instanceof Error ? err.message : '删除工时失败');
+      } finally {
+        setDeletingWorklogId(null);
+      }
+    },
+    [deletingWorklogId, fetchWorklogs, onDeleteWorklog],
+  );
+
+  const sortedWorklogs = useMemo(() => {
+    const items = worklogSummary?.items ?? [];
+    return [...items].sort((a, b) => {
+      if (a.startDate !== b.startDate) return b.startDate.localeCompare(a.startDate);
+      if ((a.startTime || '') !== (b.startTime || '')) {
+        return (b.startTime || '').localeCompare(a.startTime || '');
+      }
+      return b.id - a.id;
+    });
+  }, [worklogSummary]);
 
   const handleImageUploaded = useCallback(
     (result: JiraAttachmentUploadResult) => {
@@ -341,12 +431,24 @@ export const IssueCommentsModal: React.FC<IssueCommentsModalProps> = ({
         setConfirmDeleteAttId(null);
         return;
       }
+      if (confirmDeleteWorklogId !== null && deletingWorklogId === null) {
+        e.preventDefault();
+        setConfirmDeleteWorklogId(null);
+        return;
+      }
       if (composerExpanded && activeTab === 'comments') {
         e.preventDefault();
         setComposerExpanded(false);
         return;
       }
-      if (!submitting && !savingEdit && !deletingId && !uploadingFiles && !deletingAttId) {
+      if (
+        !submitting &&
+        !savingEdit &&
+        !deletingId &&
+        !uploadingFiles &&
+        !deletingAttId &&
+        deletingWorklogId === null
+      ) {
         onClose();
       }
     };
@@ -357,8 +459,10 @@ export const IssueCommentsModal: React.FC<IssueCommentsModalProps> = ({
     composerExpanded,
     confirmDeleteAttId,
     confirmDeleteId,
+    confirmDeleteWorklogId,
     deletingAttId,
     deletingId,
+    deletingWorklogId,
     editingId,
     lightboxImage,
     onClose,
@@ -446,8 +550,15 @@ export const IssueCommentsModal: React.FC<IssueCommentsModalProps> = ({
     }
   };
 
-  const isBusy = submitting || savingEdit || Boolean(deletingId) || uploadingFiles || Boolean(deletingAttId);
+  const isBusy =
+    submitting ||
+    savingEdit ||
+    Boolean(deletingId) ||
+    uploadingFiles ||
+    Boolean(deletingAttId) ||
+    deletingWorklogId !== null;
   const effectiveAccountId = resolvedAccountId || currentAccountId || '';
+  const showTabList = Boolean(onLoadWorklogs || onLoadAttachments);
 
   return (
     <div
@@ -489,10 +600,10 @@ export const IssueCommentsModal: React.FC<IssueCommentsModalProps> = ({
                   <span>字段</span>
                 </button>
               )}
-              {onLoadAttachments && (
+              {showTabList && (
                 <div
                   role="tablist"
-                  aria-label="切换评论与附件"
+                  aria-label="切换评论、工时与附件"
                   className="inline-flex items-center h-[24px] p-[2px] rounded-[6px] bg-[#F4F4F1] border border-[rgba(24,24,27,0.06)] shrink-0"
                 >
                   <button
@@ -509,29 +620,53 @@ export const IssueCommentsModal: React.FC<IssueCommentsModalProps> = ({
                   >
                     <MessageSquare className="w-[11px] h-[11px]" strokeWidth={1.75} />
                     <span>评论</span>
-                    <span className="font-mono-num tabular-nums text-[10.5px] text-[#71717A]">{total}</span>
-                  </button>
-                  <button
-                    type="button"
-                    role="tab"
-                    data-testid="issue-modal-tab-attachments"
-                    aria-selected={activeTab === 'attachments'}
-                    onClick={() => setActiveTab('attachments')}
-                    className={`h-full px-2 rounded-[4px] inline-flex items-center gap-1 text-[11.5px] font-medium transition-colors duration-120 ${
-                      activeTab === 'attachments'
-                        ? 'bg-white text-[#18181B] shadow-[0_1px_1px_rgba(0,0,0,0.06)]'
-                        : 'text-[#71717A] hover:text-[#18181B]'
-                    }`}
-                  >
-                    <Paperclip className="w-[11px] h-[11px]" strokeWidth={1.75} />
-                    <span>附件</span>
                     <span className="font-mono-num tabular-nums text-[10.5px] text-[#71717A]">
-                      {attachments.length}
+                      {total}
                     </span>
                   </button>
+                  {onLoadWorklogs && (
+                    <button
+                      type="button"
+                      role="tab"
+                      data-testid="issue-modal-tab-worklogs"
+                      aria-selected={activeTab === 'worklogs'}
+                      onClick={() => setActiveTab('worklogs')}
+                      className={`h-full px-2 rounded-[4px] inline-flex items-center gap-1 text-[11.5px] font-medium transition-colors duration-120 ${
+                        activeTab === 'worklogs'
+                          ? 'bg-white text-[#18181B] shadow-[0_1px_1px_rgba(0,0,0,0.06)]'
+                          : 'text-[#71717A] hover:text-[#18181B]'
+                      }`}
+                    >
+                      <Clock className="w-[11px] h-[11px]" strokeWidth={1.75} />
+                      <span>工时</span>
+                      <span className="font-mono-num tabular-nums text-[10.5px] text-[#71717A]">
+                        {worklogSummary?.myCount ?? 0}
+                      </span>
+                    </button>
+                  )}
+                  {onLoadAttachments && (
+                    <button
+                      type="button"
+                      role="tab"
+                      data-testid="issue-modal-tab-attachments"
+                      aria-selected={activeTab === 'attachments'}
+                      onClick={() => setActiveTab('attachments')}
+                      className={`h-full px-2 rounded-[4px] inline-flex items-center gap-1 text-[11.5px] font-medium transition-colors duration-120 ${
+                        activeTab === 'attachments'
+                          ? 'bg-white text-[#18181B] shadow-[0_1px_1px_rgba(0,0,0,0.06)]'
+                          : 'text-[#71717A] hover:text-[#18181B]'
+                      }`}
+                    >
+                      <Paperclip className="w-[11px] h-[11px]" strokeWidth={1.75} />
+                      <span>附件</span>
+                      <span className="font-mono-num tabular-nums text-[10.5px] text-[#71717A]">
+                        {attachments.length}
+                      </span>
+                    </button>
+                  )}
                 </div>
               )}
-              {!onLoadAttachments && (
+              {!showTabList && (
                 <span className="text-[11.5px] text-[#A1A1AA] font-mono-num tabular-nums whitespace-nowrap hidden sm:inline-flex items-center gap-1">
                   <MessageSquare className="w-[12px] h-[12px]" strokeWidth={1.75} />
                   {total}
@@ -544,7 +679,7 @@ export const IssueCommentsModal: React.FC<IssueCommentsModalProps> = ({
                 type="button"
                 aria-label="刷新"
                 title="刷新"
-                disabled={refreshing || loading || attachmentsLoading}
+                disabled={refreshing || loading || attachmentsLoading || worklogsLoading}
                 onClick={() => void handleRefreshAll()}
                 className="w-[26px] h-[26px] rounded-[6px] flex items-center justify-center text-[#71717A] hover:text-[#18181B] hover:bg-[#F4F4F1] transition-colors duration-120 disabled:opacity-50"
               >
@@ -593,7 +728,195 @@ export const IssueCommentsModal: React.FC<IssueCommentsModalProps> = ({
         )}
 
         {/* Body */}
-        {activeTab === 'attachments' ? (
+        {activeTab === 'worklogs' ? (
+          <div className="flex-1 min-h-0 flex flex-col bg-[#FAFAF8]">
+            {/* Top Summary Card */}
+            {worklogSummary && (() => {
+              const estimate =
+                worklogSummary.originalEstimateSeconds || issue.originalEstimateSeconds || 0;
+              const ratio = estimate > 0 ? worklogSummary.myTotalSeconds / estimate : 0;
+              const isOver = estimate > 0 && worklogSummary.myTotalSeconds > estimate;
+              const isHeavyOver = estimate > 0 && ratio > 1.2;
+              const barColor = !isOver
+                ? 'bg-[#1B9962]'
+                : isHeavyOver
+                  ? 'bg-[#DC2626]'
+                  : 'bg-[#D97706]';
+              const overBadgeCls = isHeavyOver
+                ? 'bg-[#FEF2F2] text-[#DC2626]'
+                : 'bg-[#FEF3C7] text-[#B45309]';
+              return (
+                <div className="shrink-0 mx-5 mt-4 mb-3 px-4 py-3 rounded-[10px] bg-white border border-[rgba(24,24,27,0.07)] flex items-center justify-between gap-3">
+                  <div className="flex items-center gap-2.5 flex-wrap min-w-0">
+                    <span className="font-mono-num text-[16px] leading-none font-semibold text-[#18181B] tabular-nums shrink-0">
+                      {formatHours(worklogSummary.myTotalSeconds)}
+                    </span>
+                    {estimate > 0 && (
+                      <>
+                        <span className="text-[#D4D4D8] text-[12px] leading-none">/</span>
+                        <span className="font-mono-num text-[12px] leading-none text-[#71717A] tabular-nums">
+                          预期 {formatHours(estimate)}
+                        </span>
+                        <span
+                          aria-hidden="true"
+                          className="w-[84px] h-[4px] rounded-full bg-[#ECEBE6] overflow-hidden shrink-0"
+                        >
+                          <span
+                            className={`block h-full rounded-full ${barColor}`}
+                            style={{ width: `${Math.min(100, Math.round(ratio * 100))}%` }}
+                          />
+                        </span>
+                        {isOver && (
+                          <span
+                            className={`font-mono-num tabular-nums px-1.5 py-[1px] rounded-[4px] text-[10.5px] leading-none font-medium ${overBadgeCls}`}
+                          >
+                            + {formatHours(worklogSummary.myTotalSeconds - estimate)}
+                          </span>
+                        )}
+                      </>
+                    )}
+                    {worklogSummary.allTotalSeconds > worklogSummary.myTotalSeconds && (
+                      <span className="font-mono-num tabular-nums text-[11.5px] leading-none text-[#A1A1AA]">
+                        全员 {formatHours(worklogSummary.allTotalSeconds)}
+                      </span>
+                    )}
+                  </div>
+                  {onLogWorkForIssue && (
+                    <button
+                      type="button"
+                      data-testid="issue-worklogs-add"
+                      onClick={() => onLogWorkForIssue(issue)}
+                      className="h-[28px] px-2.5 rounded-[7px] bg-[#18181B] hover:bg-[#27272A] text-white text-[12px] font-medium inline-flex items-center gap-1 shrink-0 transition-colors duration-120"
+                    >
+                      <Plus className="w-[13px] h-[13px]" strokeWidth={2} />
+                      <span>记一笔</span>
+                    </button>
+                  )}
+                </div>
+              );
+            })()}
+
+            <div className="flex-1 min-h-0 desktop-scroll">
+              {worklogsLoading ? (
+                <div className="mx-5 mt-4 rounded-[10px] bg-white border border-[rgba(24,24,27,0.07)] divide-y divide-[rgba(24,24,27,0.06)]">
+                  {[0, 1, 2].map((idx) => (
+                    <div key={idx} className="px-4 py-3 flex items-center gap-3">
+                      <div className="w-[72px] h-3.5 rounded bg-[#F0F0EC] animate-pulse" />
+                      <div className="flex-1 h-3.5 rounded bg-[#F0F0EC] animate-pulse" />
+                      <div className="w-10 h-3.5 rounded bg-[#F0F0EC] animate-pulse" />
+                    </div>
+                  ))}
+                </div>
+              ) : worklogsError ? (
+                <div className="py-12 px-6 flex flex-col items-center justify-center text-center">
+                  <AlertCircle className="w-[20px] h-[20px] text-[#DC2626] mb-2" strokeWidth={1.75} />
+                  <p className="text-[12.5px] text-[#B91C1C] mb-3">{worklogsError}</p>
+                  <button
+                    type="button"
+                    onClick={() => void fetchWorklogs(false)}
+                    className="surface-control h-[29px] px-3 rounded-[7px] hover:bg-[#F4F4F1] text-[12px] font-medium text-[#18181B]"
+                  >
+                    重试
+                  </button>
+                </div>
+              ) : sortedWorklogs.length === 0 ? (
+                <div
+                  data-testid="worklogs-empty-state"
+                  className="h-full min-h-[180px] py-10 px-6 flex flex-col items-center justify-center text-center"
+                >
+                  <div className="w-[36px] h-[36px] rounded-[10px] bg-[#F4F4F1] border border-[rgba(24,24,27,0.07)] flex items-center justify-center mb-2.5">
+                    <Clock className="w-[16px] h-[16px] text-[#A1A1AA]" strokeWidth={1.75} />
+                  </div>
+                  <p className="text-[13px] font-medium text-[#52525B]">暂无记录</p>
+                </div>
+              ) : (
+                <div className="divide-y divide-[rgba(24,24,27,0.06)] border-y border-[rgba(24,24,27,0.06)]">
+                  {sortedWorklogs.map((wl) => {
+                    const isConfirming = confirmDeleteWorklogId === wl.id;
+                    const isDeleting = deletingWorklogId === wl.id;
+                    return (
+                      <div
+                        key={wl.id}
+                        data-testid="issue-worklog-row"
+                        className="group px-5 py-2.5 bg-white hover:bg-[#FDFDFC] flex items-center gap-2.5 transition-colors duration-100"
+                      >
+                        <span className="font-mono-num tabular-nums text-[12px] text-[#52525B] w-[76px] shrink-0">
+                          {formatWorklogDate(wl.startDate)}
+                        </span>
+                        <span className="font-mono-num tabular-nums text-[11.5px] text-[#A1A1AA] w-[38px] shrink-0">
+                          {wl.startTime || '—'}
+                        </span>
+                        <span
+                          className={`flex-1 min-w-0 truncate text-[12.5px] ${
+                            wl.description ? 'text-[#18181B]' : 'text-[#A1A1AA]'
+                          }`}
+                          title={wl.description || undefined}
+                        >
+                          {wl.description || '-'}
+                        </span>
+
+                        {isConfirming ? (
+                          <div className="shrink-0 flex items-center gap-1.5">
+                            <button
+                              type="button"
+                              data-testid="issue-worklog-delete-confirm"
+                              disabled={isDeleting}
+                              onClick={() => void handleDeleteWorklogItem(wl.id)}
+                              className="h-[22px] px-2 rounded-[5px] bg-[#DC2626] hover:bg-[#B91C1C] text-white text-[11px] font-medium transition-colors duration-120 disabled:opacity-60"
+                            >
+                              {isDeleting ? '删除中' : '确认删除'}
+                            </button>
+                            <button
+                              type="button"
+                              disabled={isDeleting}
+                              onClick={() => setConfirmDeleteWorklogId(null)}
+                              className="h-[22px] px-2 rounded-[5px] bg-white border border-[rgba(24,24,27,0.1)] hover:bg-[#F4F4F1] text-[#52525B] text-[11px] font-medium transition-colors duration-120"
+                            >
+                              取消
+                            </button>
+                          </div>
+                        ) : (
+                          (onEditWorklog || onDeleteWorklog) && (
+                            <div className="shrink-0 flex items-center gap-0.5 opacity-0 group-hover:opacity-100 focus-within:opacity-100 transition-opacity duration-120">
+                              {onEditWorklog && (
+                                <button
+                                  type="button"
+                                  data-testid="issue-worklog-edit"
+                                  aria-label="编辑工时"
+                                  title="编辑工时"
+                                  onClick={() => onEditWorklog(wl)}
+                                  className="w-[24px] h-[24px] rounded-[5px] flex items-center justify-center text-[#71717A] hover:text-[#18181B] hover:bg-[rgba(24,24,27,0.06)] transition-colors duration-120"
+                                >
+                                  <Pencil className="w-[12.5px] h-[12.5px]" strokeWidth={1.75} />
+                                </button>
+                              )}
+                              {onDeleteWorklog && (
+                                <button
+                                  type="button"
+                                  data-testid="issue-worklog-delete"
+                                  aria-label="删除工时"
+                                  title="删除工时"
+                                  onClick={() => setConfirmDeleteWorklogId(wl.id)}
+                                  className="w-[24px] h-[24px] rounded-[5px] flex items-center justify-center text-[#71717A] hover:text-[#DC2626] hover:bg-[#FEF2F2] transition-colors duration-120"
+                                >
+                                  <Trash2 className="w-[12.5px] h-[12.5px]" strokeWidth={1.75} />
+                                </button>
+                              )}
+                            </div>
+                          )
+                        )}
+
+                        <span className="font-mono-num tabular-nums text-[12.5px] font-semibold text-[#18181B] w-[44px] text-right shrink-0">
+                          {formatHours(wl.timeSpentSeconds)}
+                        </span>
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
+          </div>
+        ) : activeTab === 'attachments' ? (
           <div className="flex-1 min-h-0 flex flex-col bg-[#FAFAF8]">
             {onUploadAttachment && (
               <div className="shrink-0 px-5 pt-4 pb-3">
@@ -643,9 +966,9 @@ export const IssueCommentsModal: React.FC<IssueCommentsModalProps> = ({
                     </div>
                     <div className="min-w-0">
                       <p className="text-[12.5px] font-medium text-[#18181B] truncate">
-                        {uploadingFiles ? '正在上传…' : '拖入任意文件到此上传'}
+                        {uploadingFiles ? '正在上传…' : '拖入文件上传'}
                       </p>
-                      <p className="text-[11px] text-[#A1A1AA]">单文件最大 50MB</p>
+                      <p className="text-[11px] text-[#A1A1AA]">最大 50MB</p>
                     </div>
                   </div>
                   <button

@@ -5,10 +5,12 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"net/http"
 	"net/url"
 	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 
 	"tempodesk/internal/types"
@@ -69,7 +71,15 @@ func isIgnoredEditField(key, sprintFieldID string) bool {
 	case "attachment", "comment", "issuelinks", "worklog", "timetracking",
 		"watches", "votes", "subtasks", "summary", "description", "status",
 		"reporter", "creator", "created", "updated", "project", "issuetype",
-		"assignee", "parent":
+		"assignee", "parent", "fixVersions", "versions":
+		return true
+	}
+	return false
+}
+
+func isTaskTypeFieldName(name string) bool {
+	switch strings.ToLower(strings.TrimSpace(name)) {
+	case "任务类型", "task", "task type":
 		return true
 	}
 	return false
@@ -445,19 +455,34 @@ func (c *Client) MatchMissingEditFieldsForIssue(
 						if !isEmptyFieldValue(f.CurrentValue) {
 							continue
 						}
-						if freq[f.Key] > 0 && (f.Key == "resolution" || len(f.AllowedValues) > 0) {
-							f.Required = true
+						if f.Key == "resolution" || len(f.AllowedValues) > 0 {
 							candidates = append(candidates, f)
 						}
 					}
-					if len(candidates) > 0 {
-						sort.SliceStable(candidates, func(i, j int) bool {
-							return freq[candidates[i].Key] > freq[candidates[j].Key]
-						})
-						if len(candidates) > 3 {
-							candidates = candidates[:3]
+					totalDone := len(doneRaw)
+					strict := make([]types.JiraTransitionField, 0, len(candidates))
+					for _, f := range candidates {
+						if freq[f.Key] == totalDone {
+							f.Required = true
+							strict = append(strict, f)
 						}
-						return candidates
+					}
+					if len(strict) == 0 {
+						for _, f := range candidates {
+							if freq[f.Key]*2 > totalDone {
+								f.Required = true
+								strict = append(strict, f)
+							}
+						}
+					}
+					if len(strict) > 0 {
+						sort.SliceStable(strict, func(i, j int) bool {
+							return freq[strict[i].Key] > freq[strict[j].Key]
+						})
+						if len(strict) > 3 {
+							strict = strict[:3]
+						}
+						return strict
 					}
 				}
 			}
@@ -468,6 +493,259 @@ func (c *Client) MatchMissingEditFieldsForIssue(
 		return nameMatches
 	}
 	return MatchMissingEditFields(verr, editFields)
+}
+
+// FindMissingDoneFields returns currently-empty exact task-type fields ("任务类型", "Task", "Task Type")
+// that should be filled when transitioning an issue to Done.
+func (c *Client) FindMissingDoneFields(creds Creds, issueKey string) []types.JiraTransitionField {
+	editFields, err := c.GetIssueEditFields(creds, issueKey)
+	if err != nil || len(editFields) == 0 {
+		return nil
+	}
+	taskTypeMissing := make([]types.JiraTransitionField, 0, 1)
+	for _, f := range editFields {
+		if f.SchemaType == "date" || f.SchemaType == "datetime" {
+			continue
+		}
+		if !isEmptyFieldValue(f.CurrentValue) {
+			continue
+		}
+		if isTaskTypeFieldName(f.Name) {
+			f.Required = true
+			taskTypeMissing = append(taskTypeMissing, f)
+		}
+	}
+	if len(taskTypeMissing) > 0 {
+		return taskTypeMissing
+	}
+	return nil
+}
+
+func toFloatHours(v any) (float64, bool) {
+	switch n := v.(type) {
+	case float64:
+		return n, true
+	case float32:
+		return float64(n), true
+	case int:
+		return float64(n), true
+	case int64:
+		return float64(n), true
+	case int32:
+		return float64(n), true
+	case json.Number:
+		f, err := n.Float64()
+		return f, err == nil
+	}
+	return 0, false
+}
+
+// NormalizeTimetrackingField converts numeric hours, numeric/duration strings, or map payloads
+// into a valid Jira timetracking field payload using exact "Xh Ym" / "Xh" / "Ym" notation.
+func NormalizeTimetrackingField(val any) (any, bool) {
+	if val == nil {
+		return map[string]string{"originalEstimate": ""}, true
+	}
+	if h, ok := toFloatHours(val); ok {
+		if h <= 0 {
+			return map[string]string{"originalEstimate": ""}, true
+		}
+		return map[string]string{"originalEstimate": FormatHoursToJiraDuration(h)}, true
+	}
+	switch x := val.(type) {
+	case string:
+		s := strings.TrimSpace(x)
+		if s == "" {
+			return map[string]string{"originalEstimate": ""}, true
+		}
+		if h, err := strconv.ParseFloat(s, 64); err == nil {
+			if h <= 0 {
+				return map[string]string{"originalEstimate": ""}, true
+			}
+			return map[string]string{"originalEstimate": FormatHoursToJiraDuration(h)}, true
+		}
+		return map[string]string{"originalEstimate": s}, true
+	case map[string]any:
+		out := make(map[string]any, len(x))
+		for k, v := range x {
+			out[k] = v
+		}
+		if oe, exists := x["originalEstimate"]; exists {
+			if oe == nil {
+				out["originalEstimate"] = ""
+			} else if h, ok := toFloatHours(oe); ok {
+				if h <= 0 {
+					out["originalEstimate"] = ""
+				} else {
+					out["originalEstimate"] = FormatHoursToJiraDuration(h)
+				}
+			} else if s, ok := oe.(string); ok {
+				trimmed := strings.TrimSpace(s)
+				if trimmed == "" {
+					out["originalEstimate"] = ""
+				} else if h, err := strconv.ParseFloat(trimmed, 64); err == nil {
+					if h <= 0 {
+						out["originalEstimate"] = ""
+					} else {
+						out["originalEstimate"] = FormatHoursToJiraDuration(h)
+					}
+				} else {
+					out["originalEstimate"] = trimmed
+				}
+			}
+		}
+		return out, true
+	case map[string]string:
+		out := make(map[string]string, len(x))
+		for k, v := range x {
+			out[k] = v
+		}
+		if s, exists := out["originalEstimate"]; exists {
+			trimmed := strings.TrimSpace(s)
+			if trimmed == "" {
+				out["originalEstimate"] = ""
+			} else if h, err := strconv.ParseFloat(trimmed, 64); err == nil {
+				if h <= 0 {
+					out["originalEstimate"] = ""
+				} else {
+					out["originalEstimate"] = FormatHoursToJiraDuration(h)
+				}
+			} else {
+				out["originalEstimate"] = trimmed
+			}
+		}
+		return out, true
+	}
+	return val, false
+}
+
+var jiraDurationTokenRe = regexp.MustCompile(`(?i)(\d+(?:\.\d+)?)\s*([wdhm])`)
+
+func parseJiraDurationToSeconds(s string) int {
+	trimmed := strings.TrimSpace(s)
+	if trimmed == "" {
+		return 0
+	}
+	matches := jiraDurationTokenRe.FindAllStringSubmatch(trimmed, -1)
+	if len(matches) > 0 {
+		var total float64
+		for _, m := range matches {
+			val, err := strconv.ParseFloat(m[1], 64)
+			if err != nil || val <= 0 {
+				continue
+			}
+			switch strings.ToLower(m[2]) {
+			case "w":
+				total += val * 144000
+			case "d":
+				total += val * 28800
+			case "h":
+				total += val * 3600
+			case "m":
+				total += val * 60
+			}
+		}
+		return int(math.Round(total))
+	}
+	if h, err := strconv.ParseFloat(trimmed, 64); err == nil && h > 0 {
+		return int(math.Round(h * 3600))
+	}
+	return 0
+}
+
+func isRemainingEstimateError(body []byte) bool {
+	lower := strings.ToLower(string(body))
+	return strings.Contains(lower, "timetracking_remainingestimate") ||
+		strings.Contains(lower, "remainingestimate") ||
+		strings.Contains(lower, "剩余估计")
+}
+
+func extractOriginalEstimateFromField(val any) string {
+	switch x := val.(type) {
+	case map[string]string:
+		return strings.TrimSpace(x["originalEstimate"])
+	case map[string]any:
+		if oe, ok := x["originalEstimate"].(string); ok {
+			return strings.TrimSpace(oe)
+		}
+	}
+	return ""
+}
+
+func extractRemainingEstimateFromField(val any) string {
+	switch x := val.(type) {
+	case map[string]string:
+		return strings.TrimSpace(x["remainingEstimate"])
+	case map[string]any:
+		if re, ok := x["remainingEstimate"].(string); ok {
+			return strings.TrimSpace(re)
+		}
+	}
+	return ""
+}
+
+func appendUniqueString(list []string, val string) []string {
+	val = strings.TrimSpace(val)
+	if val == "" {
+		return list
+	}
+	for _, existing := range list {
+		if existing == val {
+			return list
+		}
+	}
+	return append(list, val)
+}
+
+func buildTimetrackingPutPayload(otherFields map[string]any, useUpdate bool, ttObj map[string]string) map[string]any {
+	if useUpdate {
+		body := map[string]any{
+			"update": map[string]any{
+				"timetracking": []map[string]any{
+					{"edit": ttObj},
+				},
+			},
+		}
+		if len(otherFields) > 0 {
+			body["fields"] = otherFields
+		}
+		return body
+	}
+	merged := make(map[string]any, len(otherFields)+1)
+	for k, v := range otherFields {
+		merged[k] = v
+	}
+	merged["timetracking"] = ttObj
+	return map[string]any{"fields": merged}
+}
+
+type issueTimetrackingSnapshot struct {
+	RemainingEstimate        string `json:"remainingEstimate"`
+	RemainingEstimateSeconds int    `json:"remainingEstimateSeconds"`
+	TimeSpentSeconds         int    `json:"timeSpentSeconds"`
+}
+
+func (c *Client) fetchIssueTimetracking(baseURL, auth, ref string) issueTimetrackingSnapshot {
+	endpoint := baseURL + "/rest/api/3/issue/" + url.PathEscape(ref) + "?fields=timetracking"
+	req, err := http.NewRequest(http.MethodGet, endpoint, nil)
+	if err != nil {
+		return issueTimetrackingSnapshot{}
+	}
+	req.Header.Set("Authorization", auth)
+	req.Header.Set("Accept", "application/json")
+	status, body, err := c.doJSON(req)
+	if err != nil || status != http.StatusOK {
+		return issueTimetrackingSnapshot{}
+	}
+	var resp struct {
+		Fields struct {
+			Timetracking issueTimetrackingSnapshot `json:"timetracking"`
+		} `json:"fields"`
+	}
+	if json.Unmarshal(body, &resp) != nil {
+		return issueTimetrackingSnapshot{}
+	}
+	return resp.Fields.Timetracking
 }
 
 // UpdateIssueFields updates arbitrary fields on an issue via PUT /rest/api/3/issue/{key}.
@@ -483,22 +761,131 @@ func (c *Client) UpdateIssueFields(creds Creds, issueKeyOrID string, fields map[
 	if len(fields) == 0 {
 		return c.fetchSingleIssue(creds, ref)
 	}
-	payload, err := json.Marshal(map[string]any{"fields": fields})
+	doPutBody := func(payloadMap map[string]any, englishLocale bool) (int, []byte, error) {
+		payload, err := json.Marshal(payloadMap)
+		if err != nil {
+			return 0, nil, err
+		}
+		endpoint := baseURL + "/rest/api/3/issue/" + url.PathEscape(ref)
+		req, err := http.NewRequest(http.MethodPut, endpoint, bytes.NewReader(payload))
+		if err != nil {
+			return 0, nil, err
+		}
+		req.Header.Set("Authorization", auth)
+		req.Header.Set("Accept", "application/json")
+		req.Header.Set("Content-Type", "application/json")
+		if englishLocale {
+			req.Header.Set("Accept-Language", "en-US")
+		}
+		return c.doJSON(req)
+	}
+
+	rawTT, hasTT := fields["timetracking"]
+	if !hasTT || rawTT == nil {
+		status, body, err := doPutBody(map[string]any{"fields": fields}, false)
+		if err != nil {
+			return types.JiraIssue{}, err
+		}
+		if status != http.StatusNoContent && status != http.StatusOK {
+			return types.JiraIssue{}, parseJiraError(status, body, "更新任务字段失败")
+		}
+		return c.fetchSingleIssue(creds, ref)
+	}
+
+	otherFields := make(map[string]any, len(fields)-1)
+	for k, v := range fields {
+		if k != "timetracking" {
+			otherFields[k] = v
+		}
+	}
+	reqOE := extractOriginalEstimateFromField(rawTT)
+	reqRE := extractRemainingEstimateFromField(rawTT)
+
+	// Attempt 1 (Primary): Jira Cloud official partial update.timetracking edit
+	primaryTT := map[string]string{"originalEstimate": reqOE}
+	if reqRE != "" {
+		primaryTT["remainingEstimate"] = reqRE
+	}
+	status, body, err := doPutBody(buildTimetrackingPutPayload(otherFields, true, primaryTT), false)
 	if err != nil {
 		return types.JiraIssue{}, err
 	}
-	endpoint := baseURL + "/rest/api/3/issue/" + url.PathEscape(ref)
-	req, err := http.NewRequest(http.MethodPut, endpoint, bytes.NewReader(payload))
-	if err != nil {
-		return types.JiraIssue{}, err
+
+	// Fallback ladder if Jira rejects remainingEstimate (e.g. timetracking_remainingestimate 400)
+	if status == http.StatusBadRequest && isRemainingEstimateError(body) {
+		existing := c.fetchIssueTimetracking(baseURL, auth, ref)
+		remPos := ""
+		if existing.RemainingEstimateSeconds >= 60 {
+			remPos = FormatHoursToJiraDuration(float64(existing.RemainingEstimateSeconds) / 3600.0)
+		} else if reqOE != "" {
+			if remSec := parseJiraDurationToSeconds(reqOE) - existing.TimeSpentSeconds; remSec >= 60 {
+				remPos = FormatHoursToJiraDuration(float64(remSec) / 3600.0)
+			}
+		}
+
+		oeUpdate := reqOE
+		if oeUpdate == "" {
+			oeUpdate = "0h"
+		}
+		oeFields := reqOE
+		if oeFields == "" {
+			oeFields = "0m"
+		}
+
+		type retryAttempt struct {
+			useUpdate bool
+			oe        string
+			rem       string
+		}
+		attempts := make([]retryAttempt, 0, 8)
+		var updateRems []string
+		updateRems = appendUniqueString(updateRems, remPos)
+		updateRems = appendUniqueString(updateRems, "0h")
+		updateRems = appendUniqueString(updateRems, "0m")
+		updateRems = appendUniqueString(updateRems, "0")
+		for _, rem := range updateRems {
+			attempts = append(attempts, retryAttempt{useUpdate: true, oe: oeUpdate, rem: rem})
+		}
+
+		var fieldRems []string
+		fieldRems = appendUniqueString(fieldRems, remPos)
+		fieldRems = appendUniqueString(fieldRems, "0h")
+		fieldRems = appendUniqueString(fieldRems, "0m")
+		for _, rem := range fieldRems {
+			attempts = append(attempts, retryAttempt{useUpdate: false, oe: oeFields, rem: rem})
+		}
+
+		if reqOE != "" {
+			alreadyTriedReqOE := false
+			for _, a := range attempts {
+				if a.useUpdate && a.oe == reqOE && a.rem == reqOE {
+					alreadyTriedReqOE = true
+					break
+				}
+			}
+			if !alreadyTriedReqOE {
+				attempts = append(attempts, retryAttempt{useUpdate: true, oe: reqOE, rem: reqOE})
+			}
+		}
+
+		for _, a := range attempts {
+			tt := map[string]string{
+				"originalEstimate":  a.oe,
+				"remainingEstimate": a.rem,
+			}
+			status, body, err = doPutBody(buildTimetrackingPutPayload(otherFields, a.useUpdate, tt), true)
+			if err != nil {
+				return types.JiraIssue{}, err
+			}
+			if status == http.StatusNoContent || status == http.StatusOK {
+				break
+			}
+			if status != http.StatusBadRequest || !isRemainingEstimateError(body) {
+				break
+			}
+		}
 	}
-	req.Header.Set("Authorization", auth)
-	req.Header.Set("Accept", "application/json")
-	req.Header.Set("Content-Type", "application/json")
-	status, body, err := c.doJSON(req)
-	if err != nil {
-		return types.JiraIssue{}, err
-	}
+
 	if status != http.StatusNoContent && status != http.StatusOK {
 		return types.JiraIssue{}, parseJiraError(status, body, "更新任务字段失败")
 	}
@@ -745,12 +1132,22 @@ func (c *Client) GetCreateMeta(creds Creds, projectKey, issueTypeID string) (typ
 		if key == "" {
 			key = strings.TrimSpace(rf.Key)
 		}
-		if key == "" || !rf.Required || isIgnoredCreateRequiredField(key, sprintFieldID) {
+		isTaskType := isTaskTypeFieldName(rf.Name)
+		if key == "" || (!rf.Required && !isTaskType) || isIgnoredCreateRequiredField(key, sprintFieldID) {
 			continue
 		}
-		meta.RequiredFields = append(meta.RequiredFields, convertMetaField(key, rf, nil))
+		f := convertMetaField(key, rf, nil)
+		if isTaskType {
+			f.Required = true
+		}
+		meta.RequiredFields = append(meta.RequiredFields, f)
 	}
 	sort.Slice(meta.RequiredFields, func(i, j int) bool {
+		it := isTaskTypeFieldName(meta.RequiredFields[i].Name)
+		jt := isTaskTypeFieldName(meta.RequiredFields[j].Name)
+		if it != jt {
+			return it
+		}
 		return strings.ToLower(meta.RequiredFields[i].Name) < strings.ToLower(meta.RequiredFields[j].Name)
 	})
 	return meta, nil
@@ -1069,6 +1466,134 @@ func (c *Client) assignIssueToSprint(baseURL, auth, issueKey string, sprintID in
 	return nil
 }
 
+func (c *Client) putIssueFieldRaw(baseURL, auth, issueKey, fieldID string, value any) error {
+	payload, err := json.Marshal(map[string]any{"fields": map[string]any{fieldID: value}})
+	if err != nil {
+		return err
+	}
+	endpoint := baseURL + "/rest/api/3/issue/" + url.PathEscape(issueKey)
+	req, err := http.NewRequest(http.MethodPut, endpoint, bytes.NewReader(payload))
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Authorization", auth)
+	req.Header.Set("Accept", "application/json")
+	req.Header.Set("Content-Type", "application/json")
+	status, body, err := c.doJSON(req)
+	if err != nil {
+		return err
+	}
+	if status != http.StatusNoContent && status != http.StatusOK {
+		return parseJiraError(status, body, "更新 Sprint 字段失败")
+	}
+	return nil
+}
+
+func (c *Client) moveIssueToBacklog(baseURL, auth, issueKey, sprintFieldID string) error {
+	payload, _ := json.Marshal(map[string]any{"issues": []string{issueKey}})
+	endpoint := baseURL + "/rest/agile/1.0/backlog/issue"
+	req, err := http.NewRequest(http.MethodPost, endpoint, bytes.NewReader(payload))
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Authorization", auth)
+	req.Header.Set("Accept", "application/json")
+	req.Header.Set("Content-Type", "application/json")
+	status, body, err := c.doJSON(req)
+	if err != nil {
+		return err
+	}
+	if status == http.StatusNoContent || status == http.StatusOK {
+		return nil
+	}
+	if status >= 400 && status < 500 && sprintFieldID != "" {
+		return c.putIssueFieldRaw(baseURL, auth, issueKey, sprintFieldID, nil)
+	}
+	return parseJiraError(status, body, "移回 Backlog 失败")
+}
+
+// AssignIssueSprint assigns an issue to a sprint (sprintID > 0) or moves it to backlog (sprintID <= 0),
+// falling back to updating the sprint custom field directly if the Agile API rejects the request.
+func (c *Client) AssignIssueSprint(creds Creds, issueKeyOrID string, sprintID int64) error {
+	baseURL, auth, err := c.assertJiraCreds(creds)
+	if err != nil {
+		return err
+	}
+	ref, err := validateIssueRef(issueKeyOrID)
+	if err != nil {
+		return err
+	}
+	sprintFieldID := c.resolveSprintFieldID(creds)
+	if sprintID > 0 {
+		if err := c.assignIssueToSprint(baseURL, auth, ref, sprintID); err != nil {
+			if sprintFieldID != "" {
+				if fbErr := c.putIssueFieldRaw(baseURL, auth, ref, sprintFieldID, sprintID); fbErr != nil {
+					return fbErr
+				}
+			} else {
+				return err
+			}
+		}
+	} else {
+		if err := c.moveIssueToBacklog(baseURL, auth, ref, sprintFieldID); err != nil {
+			return err
+		}
+	}
+	c.invalidateRecentCache()
+	return nil
+}
+
+// UpdateIssuePlanningAndFields updates custom fields, parent Epic, original estimate, and/or sprint.
+func (c *Client) UpdateIssuePlanningAndFields(creds Creds, issueKeyOrID string, input types.JiraUpdateIssueInput) (types.JiraIssue, error) {
+	ref, err := validateIssueRef(issueKeyOrID)
+	if err != nil {
+		return types.JiraIssue{}, err
+	}
+	fields := make(map[string]any, len(input.Fields)+3)
+	for k, v := range input.Fields {
+		fields[k] = v
+	}
+	if input.Summary != nil {
+		trimmed := strings.TrimSpace(*input.Summary)
+		if trimmed == "" {
+			return types.JiraIssue{}, errors.New("任务标题不能为空")
+		}
+		fields["summary"] = trimmed
+	}
+	if tt, exists := fields["timetracking"]; exists {
+		if norm, ok := NormalizeTimetrackingField(tt); ok {
+			fields["timetracking"] = norm
+		}
+	}
+	if input.EpicKey != nil {
+		ek := strings.ToUpper(strings.TrimSpace(*input.EpicKey))
+		if ek == "" {
+			fields["parent"] = nil
+		} else {
+			fields["parent"] = map[string]string{"key": ek}
+		}
+	}
+	if input.OriginalEstimateHours != nil {
+		if *input.OriginalEstimateHours <= 0 {
+			fields["timetracking"] = map[string]string{"originalEstimate": ""}
+		} else {
+			fields["timetracking"] = map[string]string{"originalEstimate": FormatHoursToJiraDuration(*input.OriginalEstimateHours)}
+		}
+	}
+	if len(fields) > 0 {
+		if _, err := c.UpdateIssueFields(creds, ref, fields); err != nil {
+			return types.JiraIssue{}, err
+		}
+	}
+	if input.SprintID != nil {
+		if err := c.AssignIssueSprint(creds, ref, *input.SprintID); err != nil {
+			return types.JiraIssue{}, err
+		}
+	}
+	c.invalidateRecentCache()
+	return c.fetchSingleIssue(creds, ref)
+}
+
 // CreateIssue creates a Jira issue, falling back to agile sprint assignment if Sprint isn't on the create screen.
 func (c *Client) CreateIssue(creds Creds, input types.JiraCreateIssueInput) (types.JiraIssue, error) {
 	baseURL, auth, err := c.assertJiraCreds(creds)
@@ -1095,6 +1620,11 @@ func (c *Client) CreateIssue(creds Creds, input types.JiraCreateIssueInput) (typ
 	fields := make(map[string]any)
 	for k, v := range input.Fields {
 		fields[k] = v
+	}
+	if tt, exists := fields["timetracking"]; exists {
+		if norm, ok := NormalizeTimetrackingField(tt); ok {
+			fields["timetracking"] = norm
+		}
 	}
 	fields["project"] = map[string]string{"key": projectKey}
 	fields["issuetype"] = issueTypePayload
@@ -1129,6 +1659,12 @@ func (c *Client) CreateIssue(creds Creds, input types.JiraCreateIssueInput) (typ
 		fields["parent"] = map[string]string{"key": epicKey}
 	}
 
+	if input.OriginalEstimateHours > 0 {
+		if est := FormatHoursToJiraDuration(input.OriginalEstimateHours); est != "" {
+			fields["timetracking"] = map[string]string{"originalEstimate": est}
+		}
+	}
+
 	sprintFieldID := ""
 	if input.SprintID > 0 {
 		sprintFieldID = c.resolveSprintFieldID(creds)
@@ -1152,23 +1688,40 @@ func (c *Client) CreateIssue(creds Creds, input types.JiraCreateIssueInput) (typ
 		return c.doJSON(req)
 	}
 
-	status, body, err := postCreate(fields)
-	if err != nil {
-		return types.JiraIssue{}, err
-	}
-	deferredSprint := false
-	if status == http.StatusBadRequest && input.SprintID > 0 && sprintFieldID != "" {
+	deferredSprint := input.SprintID > 0 && sprintFieldID == ""
+	deferredTimetracking := false
+	var savedTimetracking any
+
+	var status int
+	var body []byte
+	for attempt := 0; attempt <= 2; attempt++ {
+		status, body, err = postCreate(fields)
+		if err != nil {
+			return types.JiraIssue{}, err
+		}
+		if status != http.StatusBadRequest {
+			break
+		}
 		bodyLower := strings.ToLower(string(body))
-		if strings.Contains(bodyLower, strings.ToLower(sprintFieldID)) || strings.Contains(bodyLower, "sprint") {
-			delete(fields, sprintFieldID)
-			deferredSprint = true
-			status, body, err = postCreate(fields)
-			if err != nil {
-				return types.JiraIssue{}, err
+		deferred := false
+		if input.SprintID > 0 && sprintFieldID != "" && !deferredSprint {
+			if strings.Contains(bodyLower, strings.ToLower(sprintFieldID)) || strings.Contains(bodyLower, "sprint") {
+				delete(fields, sprintFieldID)
+				deferredSprint = true
+				deferred = true
 			}
 		}
-	} else if input.SprintID > 0 && sprintFieldID == "" {
-		deferredSprint = true
+		if !deferredTimetracking && fields["timetracking"] != nil {
+			if strings.Contains(bodyLower, "timetracking") || strings.Contains(bodyLower, "originalestimate") || strings.Contains(bodyLower, "estimate") {
+				savedTimetracking = fields["timetracking"]
+				delete(fields, "timetracking")
+				deferredTimetracking = true
+				deferred = true
+			}
+		}
+		if !deferred {
+			break
+		}
 	}
 
 	if status != http.StatusCreated && status != http.StatusOK {
@@ -1183,6 +1736,9 @@ func (c *Client) CreateIssue(creds Creds, input types.JiraCreateIssueInput) (typ
 		return types.JiraIssue{}, errors.New("Jira 返回了无效的创建响应")
 	}
 
+	if deferredTimetracking && savedTimetracking != nil {
+		_, _ = c.UpdateIssueFields(creds, createdResp.Key, map[string]any{"timetracking": savedTimetracking})
+	}
 	if deferredSprint && input.SprintID > 0 {
 		_ = c.assignIssueToSprint(baseURL, auth, createdResp.Key, input.SprintID)
 	}

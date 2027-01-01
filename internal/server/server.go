@@ -446,18 +446,75 @@ func (s *Server) handleRecentIssues(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, items)
 }
 
+func isDoneStatusHint(toStatus, toStatusCategory string) bool {
+	if strings.EqualFold(strings.TrimSpace(toStatusCategory), "done") {
+		return true
+	}
+	switch strings.ToLower(strings.TrimSpace(toStatus)) {
+	case "done", "完成", "已完成", "已关闭", "closed", "resolved":
+		return true
+	}
+	return false
+}
+
+func hasPositiveTimetracking(val any) bool {
+	if val == nil {
+		return false
+	}
+	switch x := val.(type) {
+	case map[string]string:
+		return strings.TrimSpace(x["originalEstimate"]) != ""
+	case map[string]any:
+		if oe, ok := x["originalEstimate"].(string); ok {
+			return strings.TrimSpace(oe) != ""
+		}
+	}
+	return false
+}
+
 func (s *Server) handleIssueSubroute(w http.ResponseWriter, r *http.Request) {
 	rest := strings.TrimPrefix(r.URL.Path, "/api/issues/")
 	parts := strings.Split(strings.Trim(rest, "/"), "/")
-	if len(parts) < 2 || strings.TrimSpace(parts[0]) == "" {
+	if len(parts) < 1 || strings.TrimSpace(parts[0]) == "" {
 		writeError(w, http.StatusBadRequest, "无效的任务接口路径")
 		return
 	}
 	issueKey := strings.TrimSpace(parts[0])
-	resource := parts[1]
 	_, creds := s.activeCreds()
 
+	if len(parts) == 1 {
+		if r.Method != http.MethodGet {
+			writeError(w, http.StatusMethodNotAllowed, "不支持的请求方法")
+			return
+		}
+		detail, err := s.client.GetIssueDetail(creds, issueKey)
+		if err != nil {
+			writeError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		writeJSON(w, http.StatusOK, detail)
+		return
+	}
+
+	resource := parts[1]
+
 	switch resource {
+	case "worklogs":
+		if len(parts) != 2 {
+			writeError(w, http.StatusBadRequest, "无效的工时接口路径")
+			return
+		}
+		if r.Method != http.MethodGet {
+			writeError(w, http.StatusMethodNotAllowed, "不支持的请求方法")
+			return
+		}
+		summary, err := s.client.GetIssueWorklogs(creds, issueKey)
+		if err != nil {
+			writeError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		writeJSON(w, http.StatusOK, summary)
+
 	case "fields":
 		if len(parts) != 2 {
 			writeError(w, http.StatusBadRequest, "无效的字段接口路径")
@@ -472,14 +529,12 @@ func (s *Server) handleIssueSubroute(w http.ResponseWriter, r *http.Request) {
 			}
 			writeJSON(w, http.StatusOK, list)
 		case http.MethodPut:
-			var input struct {
-				Fields map[string]any `json:"fields"`
-			}
+			var input types.JiraUpdateIssueInput
 			if err := json.NewDecoder(r.Body).Decode(&input); err != nil {
 				writeError(w, http.StatusBadRequest, "无效的字段更新参数")
 				return
 			}
-			updated, err := s.client.UpdateIssueFields(creds, issueKey, input.Fields)
+			updated, err := s.client.UpdateIssuePlanningAndFields(creds, issueKey, input)
 			if err != nil {
 				writeError(w, http.StatusBadRequest, err.Error())
 				return
@@ -508,8 +563,65 @@ func (s *Server) handleIssueSubroute(w http.ResponseWriter, r *http.Request) {
 				writeError(w, http.StatusBadRequest, "无效的状态流转参数")
 				return
 			}
-			if len(input.EditFields) > 0 {
-				if _, err := s.client.UpdateIssueFields(creds, issueKey, input.EditFields); err != nil {
+			editFields := input.EditFields
+			if len(editFields) > 0 {
+				if rawTT, exists := editFields["timetracking"]; exists {
+					if norm, ok := jiratempo.NormalizeTimetrackingField(rawTT); ok {
+						copied := make(map[string]any, len(editFields))
+						for k, v := range editFields {
+							copied[k] = v
+						}
+						copied["timetracking"] = norm
+						editFields = copied
+					}
+				}
+			}
+
+			isDoneTarget := isDoneStatusHint(input.ToStatus, input.ToStatusCategory)
+			if strings.TrimSpace(input.ToStatus) == "" && strings.TrimSpace(input.ToStatusCategory) == "" && strings.TrimSpace(input.TransitionID) != "" {
+				if transitions, tErr := s.client.GetIssueTransitions(creds, issueKey); tErr == nil {
+					for _, tr := range transitions {
+						if tr.ID == input.TransitionID {
+							isDoneTarget = isDoneStatusHint(tr.ToStatus, tr.ToStatusCategory)
+							break
+						}
+					}
+				}
+			}
+
+			if isDoneTarget && !hasPositiveTimetracking(editFields["timetracking"]) {
+				if detail, dErr := s.client.GetIssueDetail(creds, issueKey); dErr == nil && !detail.IsEpic && detail.OriginalEstimateSeconds <= 0 {
+					myLoggedSeconds := 0
+					if wl, wErr := s.client.GetIssueWorklogs(creds, issueKey); wErr == nil {
+						myLoggedSeconds = wl.MyTotalSeconds
+					}
+					requiredEditFields := []types.JiraTransitionField{
+						{
+							Key:        "timetracking",
+							Name:       "预期工时",
+							Required:   true,
+							SchemaType: "estimate",
+						},
+					}
+					seen := map[string]bool{"timetracking": true}
+					for _, mf := range s.client.FindMissingDoneFields(creds, issueKey) {
+						if !seen[mf.Key] {
+							seen[mf.Key] = true
+							requiredEditFields = append(requiredEditFields, mf)
+						}
+					}
+					writeJSON(w, http.StatusUnprocessableEntity, map[string]any{
+						"code":               "FIELDS_REQUIRED",
+						"error":              "完成任务前请填写预期工时",
+						"requiredEditFields": requiredEditFields,
+						"myLoggedSeconds":    myLoggedSeconds,
+					})
+					return
+				}
+			}
+
+			if len(editFields) > 0 {
+				if _, err := s.client.UpdateIssueFields(creds, issueKey, editFields); err != nil {
 					writeError(w, http.StatusBadRequest, err.Error())
 					return
 				}
@@ -518,17 +630,43 @@ func (s *Server) handleIssueSubroute(w http.ResponseWriter, r *http.Request) {
 			if err != nil {
 				var verr *jiratempo.TransitionValidationError
 				if errors.As(err, &verr) {
-					editFields, eErr := s.client.GetIssueEditFields(creds, issueKey)
-					if eErr == nil && len(editFields) > 0 {
-						matched := s.client.MatchMissingEditFieldsForIssue(creds, issueKey, verr, editFields)
-						if len(matched) > 0 {
-							writeJSON(w, http.StatusUnprocessableEntity, map[string]any{
-								"error":              verr.Message,
-								"code":               "FIELDS_REQUIRED",
-								"requiredEditFields": matched,
-							})
-							return
+					editFieldsList, eErr := s.client.GetIssueEditFields(creds, issueKey)
+					var matched []types.JiraTransitionField
+					if eErr == nil && len(editFieldsList) > 0 {
+						matched = s.client.MatchMissingEditFieldsForIssue(creds, issueKey, verr, editFieldsList)
+					}
+					resp := map[string]any{
+						"error":              verr.Message,
+						"code":               "FIELDS_REQUIRED",
+						"requiredEditFields": matched,
+					}
+					if isDoneTarget && !hasPositiveTimetracking(editFields["timetracking"]) {
+						if detail, dErr := s.client.GetIssueDetail(creds, issueKey); dErr == nil && !detail.IsEpic && detail.OriginalEstimateSeconds <= 0 {
+							withTT := []types.JiraTransitionField{
+								{
+									Key:        "timetracking",
+									Name:       "预期工时",
+									Required:   true,
+									SchemaType: "estimate",
+								},
+							}
+							for _, m := range matched {
+								if m.Key != "timetracking" {
+									withTT = append(withTT, m)
+								}
+							}
+							matched = withTT
+							resp["requiredEditFields"] = matched
+							myLoggedSeconds := 0
+							if wl, wErr := s.client.GetIssueWorklogs(creds, issueKey); wErr == nil {
+								myLoggedSeconds = wl.MyTotalSeconds
+							}
+							resp["myLoggedSeconds"] = myLoggedSeconds
 						}
+					}
+					if len(matched) > 0 {
+						writeJSON(w, http.StatusUnprocessableEntity, resp)
+						return
 					}
 				}
 				writeError(w, http.StatusBadRequest, err.Error())

@@ -1,6 +1,7 @@
 import type {
   DesktopApi,
   IssueScope,
+  IssueWorklogsSummary,
   JiraAttachment,
   JiraAttachmentUploadResult,
   JiraComment,
@@ -8,10 +9,12 @@ import type {
   JiraCreateIssueInput,
   JiraCreateMeta,
   JiraIssue,
+  JiraIssueDetail,
   JiraIssuePage,
   JiraSprintOption,
   JiraTransition,
   JiraTransitionField,
+  JiraUpdateIssueInput,
   MCPStatus,
   SaveSettingsInput,
   SettingsView,
@@ -26,18 +29,21 @@ export class ApiError extends Error {
   status: number;
   code?: string;
   requiredEditFields?: JiraTransitionField[];
+  myLoggedSeconds?: number;
 
   constructor(
     message: string,
     status: number,
     code?: string,
     requiredEditFields?: JiraTransitionField[],
+    myLoggedSeconds?: number,
   ) {
     super(message);
     this.name = 'ApiError';
     this.status = status;
     this.code = code;
     this.requiredEditFields = requiredEditFields;
+    this.myLoggedSeconds = myLoggedSeconds;
   }
 }
 
@@ -82,7 +88,11 @@ async function requestJson<T>(url: string, init?: RequestInit): Promise<T> {
       rec && Array.isArray(rec.requiredEditFields)
         ? (rec.requiredEditFields as JiraTransitionField[])
         : undefined;
-    throw new ApiError(msg, res.status, code, requiredEditFields);
+    const myLoggedSeconds =
+      rec && typeof rec.myLoggedSeconds === 'number' && Number.isFinite(rec.myLoggedSeconds)
+        ? rec.myLoggedSeconds
+        : undefined;
+    throw new ApiError(msg, res.status, code, requiredEditFields, myLoggedSeconds);
   }
   return data as T;
 }
@@ -156,6 +166,10 @@ export function createHttpApi(): DesktopApi {
       return requestJson<JiraIssuePage>(`/api/issues${qs ? `?${qs}` : ''}`);
     },
     getRecentIssues: () => requestJson<JiraIssue[]>('/api/issues/recent'),
+    getIssueDetail: (issueKey: string) =>
+      requestJson<JiraIssueDetail>(`/api/issues/${encodeURIComponent(issueKey)}`),
+    getIssueWorklogs: (issueKey: string) =>
+      requestJson<IssueWorklogsSummary>(`/api/issues/${encodeURIComponent(issueKey)}/worklogs`),
     getIssueTransitions: (issueKey: string) =>
       requestJson<JiraTransition[]>(`/api/issues/${encodeURIComponent(issueKey)}/transitions`),
     transitionIssue: (
@@ -163,8 +177,11 @@ export function createHttpApi(): DesktopApi {
       transitionId: string,
       fields?: Record<string, unknown>,
       editFields?: Record<string, unknown>,
+      meta?: { toStatus?: string; toStatusCategory?: string },
     ) => {
       const body: Record<string, unknown> = { transitionId };
+      if (meta?.toStatus) body.toStatus = meta.toStatus;
+      if (meta?.toStatusCategory) body.toStatusCategory = meta.toStatusCategory;
       if (fields && Object.keys(fields).length > 0) body.fields = fields;
       if (editFields && Object.keys(editFields).length > 0) body.editFields = editFields;
       return requestJson<JiraIssue>(`/api/issues/${encodeURIComponent(issueKey)}/transitions`, {
@@ -174,10 +191,10 @@ export function createHttpApi(): DesktopApi {
     },
     getIssueEditFields: (issueKey: string) =>
       requestJson<JiraTransitionField[]>(`/api/issues/${encodeURIComponent(issueKey)}/fields`),
-    updateIssueFields: (issueKey: string, fields: Record<string, unknown>) =>
+    updateIssueFields: (issueKey: string, input: JiraUpdateIssueInput) =>
       requestJson<JiraIssue>(`/api/issues/${encodeURIComponent(issueKey)}/fields`, {
         method: 'PUT',
-        body: JSON.stringify({ fields }),
+        body: JSON.stringify(input),
       }),
     getCreateMeta: (projectKey = '', issueTypeId = '') => {
       const params = new URLSearchParams();

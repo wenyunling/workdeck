@@ -3,18 +3,23 @@ package types
 import "encoding/json"
 
 type JiraIssue struct {
-	ID             string `json:"id"`
-	Key            string `json:"key"`
-	Summary        string `json:"summary"`
-	Status         string `json:"status"`
-	StatusCategory string `json:"statusCategory,omitempty"`
-	Updated        string `json:"updated,omitempty"`
-	IssueType      string `json:"issueType,omitempty"`
-	IsEpic         bool   `json:"isEpic,omitempty"`
-	SprintName     string `json:"sprintName,omitempty"`
-	IsActiveSprint bool   `json:"isActiveSprint,omitempty"`
-	LastLoggedDate string `json:"lastLoggedDate,omitempty"`
-	HintLabel      string `json:"hintLabel,omitempty"`
+	ID                      string `json:"id"`
+	Key                     string `json:"key"`
+	Summary                 string `json:"summary"`
+	Status                  string `json:"status"`
+	StatusCategory          string `json:"statusCategory,omitempty"`
+	Updated                 string `json:"updated,omitempty"`
+	IssueType               string `json:"issueType,omitempty"`
+	IsEpic                  bool   `json:"isEpic,omitempty"`
+	EpicKey                 string `json:"epicKey,omitempty"`
+	EpicSummary             string `json:"epicSummary,omitempty"`
+	SprintID                int64  `json:"sprintId,omitempty"`
+	SprintName              string `json:"sprintName,omitempty"`
+	IsActiveSprint          bool   `json:"isActiveSprint,omitempty"`
+	OriginalEstimateSeconds int    `json:"originalEstimateSeconds,omitempty"`
+	TimeSpentSeconds        int    `json:"timeSpentSeconds,omitempty"`
+	LastLoggedDate          string `json:"lastLoggedDate,omitempty"`
+	HintLabel               string `json:"hintLabel,omitempty"`
 }
 
 type JiraIssuePage struct {
@@ -35,6 +40,17 @@ type WorklogItem struct {
 	StartTime        string `json:"startTime"`
 	TimeSpentSeconds int    `json:"timeSpentSeconds"`
 	Description      string `json:"description"`
+}
+
+type IssueWorklogsSummary struct {
+	IssueKey                string        `json:"issueKey"`
+	IssueID                 int64         `json:"issueId"`
+	MyTotalSeconds          int           `json:"myTotalSeconds"`
+	MyCount                 int           `json:"myCount"`
+	AllTotalSeconds         int           `json:"allTotalSeconds"`
+	AllCount                int           `json:"allCount"`
+	OriginalEstimateSeconds int           `json:"originalEstimateSeconds,omitempty"`
+	Items                   []WorklogItem `json:"items"`
 }
 
 type DaySummary struct {
@@ -170,9 +186,11 @@ type JiraTransition struct {
 }
 
 type JiraTransitionInput struct {
-	TransitionID string         `json:"transitionId"`
-	Fields       map[string]any `json:"fields,omitempty"`
-	EditFields   map[string]any `json:"editFields,omitempty"`
+	TransitionID     string         `json:"transitionId"`
+	ToStatus         string         `json:"toStatus,omitempty"`
+	ToStatusCategory string         `json:"toStatusCategory,omitempty"`
+	Fields           map[string]any `json:"fields,omitempty"`
+	EditFields       map[string]any `json:"editFields,omitempty"`
 }
 
 type JiraProject struct {
@@ -210,16 +228,25 @@ type JiraCreateMeta struct {
 }
 
 type JiraCreateIssueInput struct {
-	ProjectKey     string          `json:"projectKey"`
-	IssueTypeID    string          `json:"issueTypeId,omitempty"`
-	IssueTypeName  string          `json:"issueTypeName,omitempty"`
-	Summary        string          `json:"summary"`
-	Description    string          `json:"description,omitempty"`
-	DescriptionADF json.RawMessage `json:"descriptionAdf,omitempty"`
-	AssignToMe     bool            `json:"assignToMe,omitempty"`
-	EpicKey        string          `json:"epicKey,omitempty"`
-	SprintID       int64           `json:"sprintId,omitempty"`
-	Fields         map[string]any  `json:"fields,omitempty"`
+	ProjectKey            string          `json:"projectKey"`
+	IssueTypeID           string          `json:"issueTypeId,omitempty"`
+	IssueTypeName         string          `json:"issueTypeName,omitempty"`
+	Summary               string          `json:"summary"`
+	Description           string          `json:"description,omitempty"`
+	DescriptionADF        json.RawMessage `json:"descriptionAdf,omitempty"`
+	AssignToMe            bool            `json:"assignToMe,omitempty"`
+	EpicKey               string          `json:"epicKey,omitempty"`
+	SprintID              int64           `json:"sprintId,omitempty"`
+	OriginalEstimateHours float64         `json:"originalEstimateHours,omitempty"`
+	Fields                map[string]any  `json:"fields,omitempty"`
+}
+
+type JiraUpdateIssueInput struct {
+	Summary               *string        `json:"summary,omitempty"`
+	Fields                map[string]any `json:"fields,omitempty"`
+	EpicKey               *string        `json:"epicKey,omitempty"`               // "" clears parent
+	SprintID              *int64         `json:"sprintId,omitempty"`              // 0 moves to backlog
+	OriginalEstimateHours *float64       `json:"originalEstimateHours,omitempty"` // <= 0 clears estimate
 }
 
 type JiraIssueDetail struct {

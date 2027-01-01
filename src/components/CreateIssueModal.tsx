@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { Check, ChevronDown, Loader2, Search, X } from 'lucide-react';
+import { Check, ChevronDown, Loader2, X } from 'lucide-react';
 import type {
   JiraCreateIssueInput,
   JiraCreateMeta,
@@ -8,6 +8,12 @@ import type {
   JiraSprintOption,
   JiraTransitionField,
 } from '../shared/types';
+import {
+  EpicPicker,
+  SprintPicker,
+  parsePositiveHours,
+  sanitizeDecimalInput,
+} from './IssuePlanningPickers';
 
 interface CreateIssueModalProps {
   epicIssues: JiraIssue[];
@@ -54,29 +60,14 @@ export const CreateIssueModal: React.FC<CreateIssueModalProps> = ({
   const [projectKey, setProjectKey] = useState('');
   const [issueTypeId, setIssueTypeId] = useState('');
   const [summary, setSummary] = useState('');
+  const [originalEstimateStr, setOriginalEstimateStr] = useState('');
   const [description, setDescription] = useState('');
   const [assignToMe, setAssignToMe] = useState(true);
   const [customValues, setCustomValues] = useState<Record<string, string | string[]>>({});
 
-  // Epic picker
-  const [selectedEpic, setSelectedEpic] = useState<JiraIssue | null>(null);
-  const [epicOpen, setEpicOpen] = useState(false);
-  const [epicQuery, setEpicQuery] = useState('');
-  const [epicResults, setEpicResults] = useState<JiraIssue[]>(() =>
-    epicIssues.filter((i) => i.isEpic),
-  );
-  const [epicSearching, setEpicSearching] = useState(false);
-  const epicWrapRef = useRef<HTMLDivElement>(null);
-  const epicDebounceRef = useRef<number | null>(null);
-
-  // Sprint picker
+  const [selectedEpicKey, setSelectedEpicKey] = useState('');
+  const [selectedEpicLabel, setSelectedEpicLabel] = useState('');
   const [selectedSprint, setSelectedSprint] = useState<JiraSprintOption | null>(null);
-  const [sprintOpen, setSprintOpen] = useState(false);
-  const [sprintQuery, setSprintQuery] = useState('');
-  const [sprintOptions, setSprintOptions] = useState<JiraSprintOption[]>([]);
-  const [sprintLoading, setSprintLoading] = useState(false);
-  const sprintWrapRef = useRef<HTMLDivElement>(null);
-  const sprintDebounceRef = useRef<number | null>(null);
 
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -124,28 +115,10 @@ export const CreateIssueModal: React.FC<CreateIssueModalProps> = ({
     [applyMeta, onLoadCreateMeta],
   );
 
-  const fetchSprints = useCallback(
-    async (pk: string, q = '') => {
-      setSprintLoading(true);
-      try {
-        const list = await onLoadSprints(pk, q);
-        setSprintOptions(list);
-      } catch {
-        setSprintOptions([]);
-      } finally {
-        setSprintLoading(false);
-      }
-    },
-    [onLoadSprints],
-  );
-
   useEffect(() => {
     let alive = true;
     void fetchMeta().then((data) => {
       if (!alive || !data) return;
-      if (data.projectKey) {
-        void fetchSprints(data.projectKey, '');
-      }
       window.setTimeout(() => summaryRef.current?.focus(), 40);
     });
     return () => {
@@ -157,49 +130,19 @@ export const CreateIssueModal: React.FC<CreateIssueModalProps> = ({
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape' && !submitting) {
-        if (epicOpen) {
-          setEpicOpen(false);
-          return;
-        }
-        if (sprintOpen) {
-          setSprintOpen(false);
-          return;
-        }
         e.preventDefault();
+        e.stopPropagation();
         onClose();
       }
     };
     window.addEventListener('keydown', onKeyDown, true);
     return () => window.removeEventListener('keydown', onKeyDown, true);
-  }, [epicOpen, onClose, sprintOpen, submitting]);
-
-  useEffect(() => {
-    const onMouseDown = (e: MouseEvent) => {
-      const target = e.target as Node;
-      if (epicOpen && epicWrapRef.current && !epicWrapRef.current.contains(target)) {
-        setEpicOpen(false);
-      }
-      if (sprintOpen && sprintWrapRef.current && !sprintWrapRef.current.contains(target)) {
-        setSprintOpen(false);
-      }
-    };
-    document.addEventListener('mousedown', onMouseDown);
-    return () => document.removeEventListener('mousedown', onMouseDown);
-  }, [epicOpen, sprintOpen]);
-
-  useEffect(() => {
-    return () => {
-      if (epicDebounceRef.current) window.clearTimeout(epicDebounceRef.current);
-      if (sprintDebounceRef.current) window.clearTimeout(sprintDebounceRef.current);
-    };
-  }, []);
+  }, [onClose, submitting]);
 
   const handleProjectChange = (nextPK: string) => {
     setProjectKey(nextPK);
     setSelectedSprint(null);
-    setSprintQuery('');
     void fetchMeta(nextPK, '');
-    void fetchSprints(nextPK, '');
   };
 
   const handleTypeChange = (nextTypeId: string) => {
@@ -207,40 +150,16 @@ export const CreateIssueModal: React.FC<CreateIssueModalProps> = ({
     void fetchMeta(projectKey, nextTypeId);
   };
 
-  const handleEpicQueryChange = (q: string) => {
-    setEpicQuery(q);
-    if (epicDebounceRef.current) window.clearTimeout(epicDebounceRef.current);
-    epicDebounceRef.current = window.setTimeout(async () => {
-      setEpicSearching(true);
-      try {
-        const list = await onSearchEpics(q);
-        setEpicResults(list.filter((i) => i.isEpic || !q.trim()));
-      } catch {
-        // keep prior list
-      } finally {
-        setEpicSearching(false);
-      }
-    }, 220);
-  };
-
-  const handleSprintQueryChange = (q: string) => {
-    setSprintQuery(q);
-    if (sprintDebounceRef.current) window.clearTimeout(sprintDebounceRef.current);
-    sprintDebounceRef.current = window.setTimeout(() => {
-      void fetchSprints(projectKey, q);
-    }, 200);
-  };
-
-  const recommendedSprints = useMemo(
-    () => sprintOptions.filter((s) => s.recommended),
-    [sprintOptions],
-  );
-  const otherSprints = useMemo(
-    () => sprintOptions.filter((s) => !s.recommended),
-    [sprintOptions],
+  const requiredFields: JiraTransitionField[] = useMemo(
+    () =>
+      (meta?.requiredFields ?? []).filter(
+        (f) => f.key !== 'timetracking' && f.schemaType !== 'estimate',
+      ),
+    [meta?.requiredFields],
   );
 
-  const requiredFields: JiraTransitionField[] = meta?.requiredFields ?? [];
+  const parsedEstimateHours = parsePositiveHours(originalEstimateStr);
+  const validEstimate = parsedEstimateHours !== null;
 
   const missingRequired = useMemo(() => {
     return requiredFields.filter((f) => {
@@ -293,6 +212,10 @@ export const CreateIssueModal: React.FC<CreateIssueModalProps> = ({
       summaryRef.current?.focus();
       return;
     }
+    if (parsedEstimateHours === null) {
+      setError('请输入大于 0 的数字');
+      return;
+    }
     if (missingRequired.length > 0) {
       setError(`请填写必填项：${missingRequired.map((f) => f.name).join('、')}`);
       return;
@@ -302,6 +225,7 @@ export const CreateIssueModal: React.FC<CreateIssueModalProps> = ({
     setError(null);
     try {
       const issueType = meta?.issueTypes.find((t) => t.id === issueTypeId);
+      const customFields = buildCustomPayload();
       await onSubmit({
         projectKey,
         issueTypeId,
@@ -309,9 +233,10 @@ export const CreateIssueModal: React.FC<CreateIssueModalProps> = ({
         summary: summary.trim(),
         description: description.trim() || undefined,
         assignToMe,
-        epicKey: selectedEpic?.key,
+        epicKey: selectedEpicKey || undefined,
         sprintId: selectedSprint?.id,
-        fields: Object.keys(buildCustomPayload()).length > 0 ? buildCustomPayload() : undefined,
+        originalEstimateHours: parsedEstimateHours,
+        fields: Object.keys(customFields).length > 0 ? customFields : undefined,
       });
       onClose();
     } catch (err) {
@@ -319,44 +244,6 @@ export const CreateIssueModal: React.FC<CreateIssueModalProps> = ({
     } finally {
       setSubmitting(false);
     }
-  };
-
-  const renderSprintRow = (sp: JiraSprintOption) => {
-    const active = selectedSprint?.id === sp.id;
-    return (
-      <button
-        key={sp.id}
-        type="button"
-        data-testid={`sprint-option-${sp.id}`}
-        onClick={() => {
-          setSelectedSprint(sp);
-          setSprintOpen(false);
-        }}
-        className={`w-full px-2.5 py-[6px] flex items-center justify-between gap-2 text-left transition-colors duration-100 ${
-          active ? 'bg-[#F4F8FF]' : 'hover:bg-[#F5F5F3]'
-        }`}
-      >
-        <span className="text-[12px] text-[#18181B] font-medium truncate">{sp.name}</span>
-        <span className="flex items-center gap-1 shrink-0">
-          {sp.matchReason ? (
-            <span
-              className={`h-[17px] px-1.5 rounded-[4px] text-[10px] font-medium inline-flex items-center leading-none ${
-                sp.state === 'active'
-                  ? 'bg-[#E8F0FE] text-[#2563EB]'
-                  : 'bg-[#F4F4F5] text-[#52525B]'
-              }`}
-            >
-              {sp.matchReason}
-            </span>
-          ) : sp.state === 'active' ? (
-            <span className="h-[17px] px-1.5 rounded-[4px] bg-[#E8F0FE] text-[#2563EB] text-[10px] font-medium inline-flex items-center leading-none">
-              进行中
-            </span>
-          ) : null}
-          {active && <Check className="w-[12px] h-[12px] text-[#18181B]" strokeWidth={2.4} />}
-        </span>
-      </button>
-    );
   };
 
   return (
@@ -370,9 +257,12 @@ export const CreateIssueModal: React.FC<CreateIssueModalProps> = ({
         if (e.target === e.currentTarget && !submitting) onClose();
       }}
     >
-      <div className="w-full max-w-[540px] surface-popover rounded-[14px] overflow-visible">
-        <div className="px-5 py-3.5 border-b border-[rgba(24,24,27,0.06)] flex items-center justify-between gap-2">
-          <h2 id="create-issue-title" className="text-[14.5px] font-semibold tracking-[-0.015em] text-[#18181B]">
+      <div className="w-full max-w-[540px] max-h-[88vh] flex flex-col surface-popover rounded-[14px] overflow-hidden">
+        <div className="shrink-0 px-5 py-3.5 border-b border-[rgba(24,24,27,0.06)] flex items-center justify-between gap-2 bg-white">
+          <h2
+            id="create-issue-title"
+            className="text-[14.5px] font-semibold tracking-[-0.015em] text-[#18181B]"
+          >
             新建任务
           </h2>
           <button
@@ -387,6 +277,7 @@ export const CreateIssueModal: React.FC<CreateIssueModalProps> = ({
         </div>
 
         <form
+          noValidate
           onSubmit={handleSubmit}
           onKeyDown={(e) => {
             if ((e.metaKey || e.ctrlKey) && e.key === 'Enter' && !submitting) {
@@ -394,314 +285,187 @@ export const CreateIssueModal: React.FC<CreateIssueModalProps> = ({
               void handleSubmit();
             }
           }}
-          className="px-5 py-3.5 flex flex-col gap-3"
+          className="flex-1 min-h-0 flex flex-col"
         >
-          {metaError && (
-            <div className="px-3 py-2 rounded-[7px] bg-[#FEF2F2] border border-[#FECACA] text-[#B91C1C] text-[12px]">
-              {metaError}
-            </div>
-          )}
-
-          {/* Row 1: Project & Issue Type */}
-          <div className="grid grid-cols-2 gap-3">
-            <div className="flex flex-col gap-1">
-              <label htmlFor="ci-project" className="text-[11.5px] font-medium text-[#52525B]">
-                项目
-              </label>
-              <div className="relative">
-                <select
-                  id="ci-project"
-                  data-testid="create-project-select"
-                  value={projectKey}
-                  disabled={metaLoading}
-                  onChange={(e) => handleProjectChange(e.target.value)}
-                  className="surface-control w-full h-[34px] pl-2.5 pr-7 rounded-[8px] text-[12.5px] text-[#18181B] appearance-none focus:border-[rgba(24,24,27,0.34)] focus:outline-none disabled:opacity-60"
-                >
-                  {metaLoading && !meta ? (
-                    <option value="">加载中…</option>
-                  ) : (
-                    (meta?.projects ?? []).map((p) => (
-                      <option key={p.key} value={p.key}>
-                        {p.key} · {p.name}
-                      </option>
-                    ))
-                  )}
-                </select>
-                <ChevronDown
-                  className="w-[13px] h-[13px] text-[#A1A1AA] absolute right-2.5 top-1/2 -translate-y-1/2 pointer-events-none"
-                  strokeWidth={1.8}
-                />
+          <div className="flex-1 min-h-0 desktop-scroll px-5 py-3.5 flex flex-col gap-3">
+            {metaError && (
+              <div className="px-3 py-2 rounded-[7px] bg-[#FEF2F2] border border-[#FECACA] text-[#B91C1C] text-[12px]">
+                {metaError}
               </div>
-            </div>
+            )}
 
-            <div className="flex flex-col gap-1">
-              <label htmlFor="ci-type" className="text-[11.5px] font-medium text-[#52525B]">
-                类型
-              </label>
-              <div className="relative">
-                <select
-                  id="ci-type"
-                  data-testid="create-type-select"
-                  value={issueTypeId}
-                  disabled={metaLoading || !meta?.issueTypes.length}
-                  onChange={(e) => handleTypeChange(e.target.value)}
-                  className="surface-control w-full h-[34px] pl-2.5 pr-7 rounded-[8px] text-[12.5px] text-[#18181B] appearance-none focus:border-[rgba(24,24,27,0.34)] focus:outline-none disabled:opacity-60"
-                >
-                  {(meta?.issueTypes ?? []).map((t) => (
-                    <option key={t.id} value={t.id}>
-                      {t.name}
-                    </option>
-                  ))}
-                </select>
-                <ChevronDown
-                  className="w-[13px] h-[13px] text-[#A1A1AA] absolute right-2.5 top-1/2 -translate-y-1/2 pointer-events-none"
-                  strokeWidth={1.8}
-                />
-              </div>
-            </div>
-          </div>
-
-          {/* Row 2: Summary */}
-          <div className="flex flex-col gap-1">
-            <label htmlFor="ci-summary" className="text-[11.5px] font-medium text-[#52525B]">
-              标题
-            </label>
-            <input
-              ref={summaryRef}
-              id="ci-summary"
-              data-testid="create-summary-input"
-              type="text"
-              value={summary}
-              onChange={(e) => {
-                setSummary(e.target.value);
-                if (error) setError(null);
-              }}
-              placeholder="简明描述要完成的任务…"
-              className="surface-control h-[35px] px-3 rounded-[8px] text-[13px] text-[#18181B] placeholder:text-[#A1A1AA] focus:border-[rgba(24,24,27,0.36)] focus:outline-none"
-            />
-          </div>
-
-          {/* Row 3: Epic & Smart Sprint */}
-          <div className="grid grid-cols-2 gap-3">
-            {/* Epic */}
-            <div ref={epicWrapRef} className="relative flex flex-col gap-1">
-              <span className="text-[11.5px] font-medium text-[#52525B]">Epic</span>
-              <button
-                type="button"
-                data-testid="create-epic-trigger"
-                onClick={() => {
-                  setSprintOpen(false);
-                  setEpicOpen((o) => !o);
-                }}
-                className={`surface-control h-[34px] px-2.5 rounded-[8px] flex items-center justify-between gap-2 text-left text-[12.5px] transition-colors ${
-                  epicOpen ? 'border-[rgba(24,24,27,0.3)]' : 'hover:bg-[#FAF9F7]'
-                }`}
-              >
-                <span className={`truncate ${selectedEpic ? 'text-[#18181B]' : 'text-[#A1A1AA]'}`}>
-                  {selectedEpic ? `${selectedEpic.key} · ${selectedEpic.summary}` : '不关联 Epic'}
-                </span>
-                <span className="flex items-center gap-1 shrink-0">
-                  {selectedEpic && (
-                    <span
-                      role="button"
-                      tabIndex={0}
-                      aria-label="清除 Epic"
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        setSelectedEpic(null);
-                      }}
-                      className="w-[16px] h-[16px] rounded-[4px] flex items-center justify-center text-[#A1A1AA] hover:text-[#18181B] hover:bg-[#EEEEEA]"
-                    >
-                      <X className="w-[11px] h-[11px]" strokeWidth={2} />
-                    </span>
-                  )}
-                  <ChevronDown className="w-[13px] h-[13px] text-[#A1A1AA]" strokeWidth={1.8} />
-                </span>
-              </button>
-
-              {epicOpen && (
-                <div className="surface-popover absolute left-0 right-0 top-[calc(100%+4px)] z-[85] rounded-[10px] overflow-hidden">
-                  <div className="p-2 border-b border-[rgba(24,24,27,0.06)]">
-                    <div className="relative">
-                      <Search className="w-[12.5px] h-[12.5px] text-[#A1A1AA] absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
-                      <input
-                        type="text"
-                        value={epicQuery}
-                        onChange={(e) => handleEpicQueryChange(e.target.value)}
-                        placeholder="搜索 Epic…"
-                        className="w-full h-[28px] pl-7 pr-2 rounded-[6px] bg-[#F5F5F3] text-[12px] text-[#18181B] placeholder:text-[#A1A1AA] focus:outline-none"
-                      />
-                    </div>
-                  </div>
-                  <div className="max-h-[190px] desktop-scroll py-1">
-                    {epicSearching ? (
-                      <div className="px-3 py-3 text-[12px] text-[#71717A] flex items-center gap-1.5">
-                        <Loader2 className="w-[12px] h-[12px] animate-spin" />
-                        <span>搜索中…</span>
-                      </div>
-                    ) : epicResults.length === 0 ? (
-                      <div className="px-3 py-3 text-[12px] text-[#A1A1AA]">未找到相关 Epic</div>
+            {/* Row 1: Project, Issue Type & Original Estimate */}
+            <div className="grid grid-cols-[1fr_1fr_118px] gap-3">
+              <div className="flex flex-col gap-1 min-w-0">
+                <label htmlFor="ci-project" className="text-[11.5px] font-medium text-[#52525B]">
+                  项目
+                </label>
+                <div className="relative">
+                  <select
+                    id="ci-project"
+                    data-testid="create-project-select"
+                    value={projectKey}
+                    disabled={metaLoading}
+                    onChange={(e) => handleProjectChange(e.target.value)}
+                    className="surface-control w-full h-[34px] pl-2.5 pr-7 rounded-[8px] text-[12.5px] text-[#18181B] appearance-none focus:border-[rgba(24,24,27,0.34)] focus:outline-none disabled:opacity-60"
+                  >
+                    {metaLoading && !meta ? (
+                      <option value="">加载中…</option>
                     ) : (
-                      epicResults.map((ep) => {
-                        const active = selectedEpic?.key === ep.key;
+                      (meta?.projects ?? []).map((p) => (
+                        <option key={p.key} value={p.key}>
+                          {p.key} · {p.name}
+                        </option>
+                      ))
+                    )}
+                  </select>
+                  <ChevronDown
+                    className="w-[13px] h-[13px] text-[#A1A1AA] absolute right-2.5 top-1/2 -translate-y-1/2 pointer-events-none"
+                    strokeWidth={1.8}
+                  />
+                </div>
+              </div>
+
+              <div className="flex flex-col gap-1 min-w-0">
+                <label htmlFor="ci-type" className="text-[11.5px] font-medium text-[#52525B]">
+                  类型
+                </label>
+                <div className="relative">
+                  <select
+                    id="ci-type"
+                    data-testid="create-type-select"
+                    value={issueTypeId}
+                    disabled={metaLoading || !meta?.issueTypes.length}
+                    onChange={(e) => handleTypeChange(e.target.value)}
+                    className="surface-control w-full h-[34px] pl-2.5 pr-7 rounded-[8px] text-[12.5px] text-[#18181B] appearance-none focus:border-[rgba(24,24,27,0.34)] focus:outline-none disabled:opacity-60"
+                  >
+                    {(meta?.issueTypes ?? []).map((t) => (
+                      <option key={t.id} value={t.id}>
+                        {t.name}
+                      </option>
+                    ))}
+                  </select>
+                  <ChevronDown
+                    className="w-[13px] h-[13px] text-[#A1A1AA] absolute right-2.5 top-1/2 -translate-y-1/2 pointer-events-none"
+                    strokeWidth={1.8}
+                  />
+                </div>
+              </div>
+
+              <div className="flex flex-col gap-1 min-w-0">
+                <label
+                  htmlFor="ci-estimate"
+                  className="text-[11.5px] font-medium text-[#52525B] flex items-center gap-0.5 whitespace-nowrap"
+                >
+                  <span>预期工时</span>
+                  <span className="text-[#DC2626]">*</span>
+                </label>
+                <div className="relative">
+                  <input
+                    id="ci-estimate"
+                    data-testid="create-estimate-input"
+                    type="text"
+                    inputMode="decimal"
+                    value={originalEstimateStr}
+                    onChange={(e) => {
+                      setOriginalEstimateStr(sanitizeDecimalInput(e.target.value));
+                      if (error) setError(null);
+                    }}
+                    placeholder="7.5"
+                    className="surface-control w-full h-[34px] pl-2.5 pr-6 rounded-[8px] font-mono-num text-[12.5px] text-[#18181B] placeholder:text-[#C4C4C9] focus:border-[rgba(24,24,27,0.36)] focus:outline-none"
+                  />
+                  <span className="absolute right-2.5 top-1/2 -translate-y-1/2 text-[11.5px] font-mono-num text-[#A1A1AA] pointer-events-none">
+                    h
+                  </span>
+                </div>
+              </div>
+            </div>
+
+            {/* Row 2: Summary */}
+            <div className="flex flex-col gap-1">
+              <label htmlFor="ci-summary" className="text-[11.5px] font-medium text-[#52525B]">
+                标题
+              </label>
+              <input
+                ref={summaryRef}
+                id="ci-summary"
+                data-testid="create-summary-input"
+                type="text"
+                value={summary}
+                onChange={(e) => {
+                  setSummary(e.target.value);
+                  if (error) setError(null);
+                }}
+                placeholder="任务标题"
+                className="surface-control h-[34px] px-3 rounded-[8px] text-[12.5px] text-[#18181B] placeholder:text-[#A1A1AA] focus:border-[rgba(24,24,27,0.36)] focus:outline-none"
+              />
+            </div>
+
+            {/* Row 3: Epic & Smart Sprint */}
+            <div className="grid grid-cols-2 gap-3">
+              <EpicPicker
+                selectedKey={selectedEpicKey}
+                selectedLabel={selectedEpicLabel}
+                epicIssues={epicIssues}
+                onSearchEpics={onSearchEpics}
+                triggerTestId="create-epic-trigger"
+                onSelect={(key, label) => {
+                  setSelectedEpicKey(key);
+                  setSelectedEpicLabel(label);
+                }}
+              />
+              <SprintPicker
+                projectKey={projectKey}
+                selectedSprintId={selectedSprint?.id ?? 0}
+                selectedSprintName={selectedSprint?.name ?? ''}
+                onLoadSprints={onLoadSprints}
+                triggerTestId="create-sprint-trigger"
+                menuTestId="create-sprint-menu"
+                searchTestId="create-sprint-search"
+                onSelect={(sp) => setSelectedSprint(sp)}
+              />
+            </div>
+
+            {/* Dynamic required fields from createmeta */}
+            {requiredFields.map((field) => {
+              const hasOpts = Array.isArray(field.allowedValues) && field.allowedValues.length > 0;
+              const val = customValues[field.key];
+              return (
+                <div key={field.key} className="flex flex-col gap-1">
+                  <label className="text-[11.5px] font-medium text-[#52525B] flex items-center gap-1">
+                    <span>{field.name}</span>
+                    <span className="text-[#DC2626]">*</span>
+                  </label>
+                  {hasOpts && field.allowedValues!.length <= 5 && field.schemaType !== 'array' ? (
+                    <div className="flex flex-wrap gap-1.5">
+                      {field.allowedValues!.map((opt) => {
+                        const ok = getOptKey(opt);
+                        const active = val === ok;
                         return (
                           <button
-                            key={ep.key}
+                            key={ok}
                             type="button"
-                            onClick={() => {
-                              setSelectedEpic(ep);
-                              setEpicOpen(false);
-                            }}
-                            className={`w-full px-2.5 py-[6px] flex items-center gap-2 text-left transition-colors ${
-                              active ? 'bg-[#F4F8FF]' : 'hover:bg-[#F5F5F3]'
+                            onClick={() => setCustomValues((p) => ({ ...p, [field.key]: ok }))}
+                            className={`h-[30px] px-2.5 rounded-[8px] border text-[12px] font-medium inline-flex items-center gap-1 transition-all ${
+                              active
+                                ? 'bg-[#18181B] border-[#18181B] text-white'
+                                : 'bg-white border-black/[0.09] text-[#3F3F46] hover:bg-[#F5F5F3]'
                             }`}
                           >
-                            <span className="font-mono-num text-[10.5px] text-[#52525B] bg-[#F4F4F1] px-1 py-[1px] rounded-[4px] shrink-0">
-                              {ep.key}
-                            </span>
-                            <span className="text-[12px] text-[#18181B] truncate flex-1">
-                              {ep.summary}
-                            </span>
-                            {active && <Check className="w-[12px] h-[12px] text-[#18181B] shrink-0" />}
+                            {active && <Check className="w-[11px] h-[11px]" strokeWidth={2.5} />}
+                            <span>{getOptLabel(opt)}</span>
                           </button>
                         );
-                      })
-                    )}
-                  </div>
-                </div>
-              )}
-            </div>
-
-            {/* Sprint */}
-            <div ref={sprintWrapRef} className="relative flex flex-col gap-1">
-              <span className="text-[11.5px] font-medium text-[#52525B]">Sprint</span>
-              <button
-                type="button"
-                data-testid="create-sprint-trigger"
-                onClick={() => {
-                  setEpicOpen(false);
-                  setSprintOpen((o) => !o);
-                }}
-                className={`surface-control h-[34px] px-2.5 rounded-[8px] flex items-center justify-between gap-2 text-left text-[12.5px] transition-colors ${
-                  sprintOpen ? 'border-[rgba(24,24,27,0.3)]' : 'hover:bg-[#FAF9F7]'
-                }`}
-              >
-                <span
-                  title={selectedSprint?.name}
-                  className={`truncate ${selectedSprint ? 'text-[#18181B]' : 'text-[#A1A1AA]'}`}
-                >
-                  {selectedSprint ? selectedSprint.name : '暂不放入 Sprint'}
-                </span>
-                <span className="flex items-center gap-1 shrink-0">
-                  {selectedSprint && (
-                    <span
-                      role="button"
-                      tabIndex={0}
-                      aria-label="清除 Sprint"
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        setSelectedSprint(null);
-                      }}
-                      className="w-[16px] h-[16px] rounded-[4px] flex items-center justify-center text-[#A1A1AA] hover:text-[#18181B] hover:bg-[#EEEEEA]"
-                    >
-                      <X className="w-[11px] h-[11px]" strokeWidth={2} />
-                    </span>
-                  )}
-                  <ChevronDown className="w-[13px] h-[13px] text-[#A1A1AA]" strokeWidth={1.8} />
-                </span>
-              </button>
-
-              {sprintOpen && (
-                <div
-                  data-testid="create-sprint-menu"
-                  className="surface-popover absolute left-0 right-0 top-[calc(100%+4px)] z-[85] rounded-[10px] overflow-hidden min-w-[240px]"
-                >
-                  <div className="p-2 border-b border-[rgba(24,24,27,0.06)]">
-                    <div className="relative">
-                      <Search className="w-[12.5px] h-[12.5px] text-[#A1A1AA] absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
-                      <input
-                        type="text"
-                        data-testid="create-sprint-search"
-                        value={sprintQuery}
-                        onChange={(e) => handleSprintQueryChange(e.target.value)}
-                        placeholder="搜索 Sprint…"
-                        className="w-full h-[28px] pl-7 pr-2 rounded-[6px] bg-[#F5F5F3] text-[12px] text-[#18181B] placeholder:text-[#A1A1AA] focus:outline-none"
-                      />
+                      })}
                     </div>
-                  </div>
-                  <div className="max-h-[210px] desktop-scroll py-1">
-                    {sprintLoading ? (
-                      <div className="px-3 py-3 text-[12px] text-[#71717A] flex items-center gap-1.5">
-                        <Loader2 className="w-[12px] h-[12px] animate-spin" />
-                        <span>匹配推荐中…</span>
-                      </div>
-                    ) : sprintOptions.length === 0 ? (
-                      <div className="px-3 py-3 text-[12px] text-[#A1A1AA]">暂无匹配 Sprint</div>
-                    ) : (
-                      <>
-                        {recommendedSprints.length > 0 && (
-                          <div>
-                            <div className="px-2.5 pt-1 pb-0.5 text-[10px] font-medium text-[#9E9EA6]">
-                              推荐
-                            </div>
-                            {recommendedSprints.map(renderSprintRow)}
-                          </div>
-                        )}
-                        {otherSprints.length > 0 && (
-                          <div className={recommendedSprints.length > 0 ? 'mt-1 pt-1 border-t border-[rgba(24,24,27,0.06)]' : ''}>
-                            <div className="px-2.5 pt-0.5 pb-0.5 text-[10px] font-medium text-[#9E9EA6]">
-                              其他 Sprint
-                            </div>
-                            {otherSprints.map(renderSprintRow)}
-                          </div>
-                        )}
-                      </>
-                    )}
-                  </div>
-                </div>
-              )}
-            </div>
-          </div>
-
-          {/* Dynamic required fields from createmeta */}
-          {requiredFields.length > 0 && (
-            <div className="max-h-[130px] desktop-scroll flex flex-col gap-2.5 pr-0.5">
-              {requiredFields.map((field) => {
-                const hasOpts = Array.isArray(field.allowedValues) && field.allowedValues.length > 0;
-                const val = customValues[field.key];
-                return (
-                  <div key={field.key} className="flex flex-col gap-1">
-                    <label className="text-[11.5px] font-medium text-[#52525B] flex items-center gap-1">
-                      <span>{field.name}</span>
-                      <span className="text-[#DC2626]">*</span>
-                    </label>
-                    {hasOpts && field.allowedValues!.length <= 5 && field.schemaType !== 'array' ? (
-                      <div className="flex flex-wrap gap-1.5">
-                        {field.allowedValues!.map((opt) => {
-                          const ok = getOptKey(opt);
-                          const active = val === ok;
-                          return (
-                            <button
-                              key={ok}
-                              type="button"
-                              onClick={() => setCustomValues((p) => ({ ...p, [field.key]: ok }))}
-                              className={`h-[27px] px-2.5 rounded-[7px] border text-[12px] font-medium inline-flex items-center gap-1 transition-all ${
-                                active
-                                  ? 'bg-[#18181B] border-[#18181B] text-white'
-                                  : 'bg-white border-black/[0.09] text-[#3F3F46] hover:bg-[#F5F5F3]'
-                              }`}
-                            >
-                              {active && <Check className="w-[11px] h-[11px]" strokeWidth={2.5} />}
-                              <span>{getOptLabel(opt)}</span>
-                            </button>
-                          );
-                        })}
-                      </div>
-                    ) : hasOpts ? (
+                  ) : hasOpts ? (
+                    <div className="relative">
                       <select
                         value={typeof val === 'string' ? val : ''}
-                        onChange={(e) => setCustomValues((p) => ({ ...p, [field.key]: e.target.value }))}
-                        className="surface-control h-[32px] px-2.5 rounded-[7px] text-[12.5px] text-[#18181B] focus:outline-none"
+                        onChange={(e) =>
+                          setCustomValues((p) => ({ ...p, [field.key]: e.target.value }))
+                        }
+                        className="surface-control w-full h-[34px] pl-2.5 pr-7 rounded-[8px] text-[12.5px] text-[#18181B] appearance-none focus:border-[rgba(24,24,27,0.34)] focus:outline-none"
                       >
                         <option value="">请选择…</option>
                         {field.allowedValues!.map((opt) => {
@@ -713,43 +477,54 @@ export const CreateIssueModal: React.FC<CreateIssueModalProps> = ({
                           );
                         })}
                       </select>
-                    ) : (
-                      <input
-                        type={field.schemaType === 'number' ? 'number' : 'text'}
-                        value={typeof val === 'string' ? val : ''}
-                        onChange={(e) => setCustomValues((p) => ({ ...p, [field.key]: e.target.value }))}
-                        placeholder={`输入${field.name}…`}
-                        className="surface-control h-[32px] px-2.5 rounded-[7px] text-[12.5px] text-[#18181B] placeholder:text-[#A1A1AA] focus:outline-none"
+                      <ChevronDown
+                        className="w-[13px] h-[13px] text-[#A1A1AA] absolute right-2.5 top-1/2 -translate-y-1/2 pointer-events-none"
+                        strokeWidth={1.8}
                       />
-                    )}
-                  </div>
-                );
-              })}
-            </div>
-          )}
+                    </div>
+                  ) : (
+                    <input
+                      type="text"
+                      inputMode={field.schemaType === 'number' ? 'decimal' : undefined}
+                      value={typeof val === 'string' ? val : ''}
+                      onChange={(e) => {
+                        const nextVal =
+                          field.schemaType === 'number'
+                            ? sanitizeDecimalInput(e.target.value)
+                            : e.target.value;
+                        setCustomValues((p) => ({ ...p, [field.key]: nextVal }));
+                      }}
+                      placeholder={field.name}
+                      className="surface-control h-[34px] px-2.5 rounded-[8px] text-[12.5px] text-[#18181B] placeholder:text-[#A1A1AA] focus:border-[rgba(24,24,27,0.34)] focus:outline-none"
+                    />
+                  )}
+                </div>
+              );
+            })}
 
-          {/* Description */}
-          <div className="flex flex-col gap-1">
-            <label htmlFor="ci-desc" className="text-[11.5px] font-medium text-[#52525B]">
-              描述 <span className="text-[#A1A1AA] font-normal">可选</span>
-            </label>
-            <textarea
-              id="ci-desc"
-              rows={3}
-              value={description}
-              onChange={(e) => setDescription(e.target.value)}
-              placeholder="补充背景或验收标准（支持 Markdown）"
-              className="surface-control px-3 py-2 rounded-[8px] text-[12.5px] text-[#18181B] placeholder:text-[#A1A1AA] focus:border-[rgba(24,24,27,0.34)] focus:outline-none resize-none leading-relaxed"
-            />
+            {/* Description */}
+            <div className="flex flex-col gap-1">
+              <label htmlFor="ci-desc" className="text-[11.5px] font-medium text-[#52525B]">
+                描述 <span className="text-[#A1A1AA] font-normal">可选</span>
+              </label>
+              <textarea
+                id="ci-desc"
+                rows={3}
+                value={description}
+                onChange={(e) => setDescription(e.target.value)}
+                placeholder="支持 Markdown"
+                className="surface-control px-3 py-2 rounded-[8px] text-[12.5px] text-[#18181B] placeholder:text-[#A1A1AA] focus:border-[rgba(24,24,27,0.34)] focus:outline-none resize-none leading-relaxed"
+              />
+            </div>
+
+            {error && (
+              <div className="px-2.5 py-1.5 rounded-[7px] bg-[#FEF2F2] border border-[#FECACA] text-[#B91C1C] text-[12px]">
+                {error}
+              </div>
+            )}
           </div>
 
-          {error && (
-            <div className="px-2.5 py-1.5 rounded-[7px] bg-[#FEF2F2] border border-[#FECACA] text-[#B91C1C] text-[12px]">
-              {error}
-            </div>
-          )}
-
-          <div className="pt-2.5 border-t border-black/[0.06] flex items-center justify-between gap-2">
+          <div className="shrink-0 px-5 py-3 border-t border-black/[0.06] bg-white flex items-center justify-between gap-2">
             <label className="inline-flex items-center gap-2 text-[12px] text-[#52525B] cursor-pointer select-none">
               <input
                 type="checkbox"
@@ -775,7 +550,13 @@ export const CreateIssueModal: React.FC<CreateIssueModalProps> = ({
               <button
                 type="submit"
                 data-testid="create-issue-submit"
-                disabled={submitting || !projectKey || !summary.trim()}
+                disabled={
+                  submitting ||
+                  !projectKey ||
+                  !summary.trim() ||
+                  !validEstimate ||
+                  missingRequired.length > 0
+                }
                 className="h-[31px] px-3.5 rounded-[7px] bg-[#18181B] hover:bg-[#27272A] text-white text-[12px] font-medium inline-flex items-center gap-1.5 transition-colors disabled:opacity-45"
               >
                 {submitting && <Loader2 className="w-[12.5px] h-[12.5px] animate-spin" />}
